@@ -3,7 +3,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:get/get.dart';
 import '../../core/utils/app_log.dart';
-import '../../core/utils/runtime_envir.dart';
 import 'package:xterm/xterm.dart';
 
 import '../../../core/services/proot_runner.dart';
@@ -192,14 +191,16 @@ class TerminalTabManager extends GetxController {
     _tabCounter++;
     final newTitle = '终端 $_tabCounter';
     final newTerminal = Terminal(maxLines: 5000);
-    final prootPath = '${RuntimeEnvir.binPath}/proot';
-    final args = ProotRunner.buildProotArgs(isInteractive: true);
-    final env = ProotRunner.getProotEnv(
-      extraEnv: {'MAIBOT_PROC_ROLE': 'interactive_terminal'},
+    const roleEnv = {'MAIBOT_PROC_ROLE': 'interactive_terminal'};
+    final runtimePath = ProotRunner.binaryPath;
+    final args = ProotRunner.buildProotArgs(
+      isInteractive: true,
+      extraEnv: roleEnv,
     );
+    final env = ProotRunner.getHostEnv(extraEnv: roleEnv);
     try {
       newTerminal.write('正在启动系统交互终端...\r\n\r\n');
-      final process = await Process.start(prootPath, args, environment: env);
+      final process = await Process.start(runtimePath, args, environment: env);
 
       newTerminal.onOutput = (data) {
         if (isCtrlActive.value || isAltActive.value || isShiftActive.value) {

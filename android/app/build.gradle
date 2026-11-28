@@ -37,7 +37,7 @@ android {
     defaultConfig {
         applicationId 'com.maibot.maibot_android'
         minSdk = 24
-        targetSdk = 37
+        targetSdk = 28
         versionCode = flutter.versionCode
         versionName = flutter.versionName
         ndk {
@@ -46,7 +46,7 @@ android {
     }
 
     lint {
-        disable 'InvalidPackage'
+        disable 'InvalidPackage', 'ExpiredTargetSdkVersion'
     }
     packaging {
         jniLibs {
@@ -71,6 +71,7 @@ android {
             // 禁用对特定原生库的strip操作，避免处理错误
             packaging {
                 doNotStrip '**/libsudo.so'
+                doNotStrip '**/libchroot_ng.so'
             }
         }
         debug {
@@ -80,6 +81,7 @@ android {
             // 禁用对特定原生库的strip操作，避免处理错误
             packaging {
                 doNotStrip '**/libsudo.so'
+                doNotStrip '**/libchroot_ng.so'
             }
         }
     }

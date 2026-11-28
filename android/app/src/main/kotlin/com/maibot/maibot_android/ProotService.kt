@@ -1134,6 +1134,11 @@ class ProotService : Service() {
                     if (isStopped) return@launch
                     historyBuffer.clear()
 
+                    File(tmpPath).mkdirs()
+                    try {
+                        Os.chmod(tmpPath, 448)
+                    } catch (_: Exception) {}
+
                     val cmd = mutableListOf<String>()
                     val busyboxFile = File("$binPath/busybox")
                     if (busyboxFile.exists()) {
@@ -1142,28 +1147,30 @@ class ProotService : Service() {
                     }
                     cmd.addAll(
                         listOf(
-                            "$binPath/proot",
-                            "-0",
-                            "-r", ubuntuPath,
-                            "--link2symlink",
-                            "-b", "/dev",
-                            "-b", "/proc",
-                            "-b", "/sys",
+                            "$binPath/chroot-ng",
+                            "-u",
+                            "-l",
+                            "-R",
+                            "--shared-proc"
+                        )
+                    )
+                    if (File("/sys").exists()) {
+                        cmd.addAll(listOf("-b", "/sys:/sys"))
+                    }
+                    cmd.addAll(
+                        listOf(
                             "-b", "$tmpPath:/tmp",
-                            "-b", "$tmpPath:/dev/shm",
-                            "-w", "/root"
+                            "-b", "$tmpPath:/dev/shm"
                         )
                     )
 
-                    // Fake sysdata bindings to prevent Python/uv crashes on restricted Android /proc
+                    // Fake sysdata bindings for /proc entries not synthesized by chroot-ng
                     val fakeProcs = arrayOf(
-                        ".loadavg", ".stat", ".uptime", ".version", ".vmstat",
-                        ".meminfo", ".cpuinfo",
+                        ".vmstat", ".meminfo", ".cpuinfo",
                         ".sysctl_entry_cap_last_cap", ".sysctl_inotify_max_user_watches"
                     )
                     val targetProcs = arrayOf(
-                        "/proc/loadavg", "/proc/stat", "/proc/uptime", "/proc/version", "/proc/vmstat",
-                        "/proc/meminfo", "/proc/cpuinfo",
+                        "/proc/vmstat", "/proc/meminfo", "/proc/cpuinfo",
                         "/proc/sys/kernel/cap_last_cap", "/proc/sys/fs/inotify/max_user_watches"
                     )
                     for (i in fakeProcs.indices) {
@@ -1173,6 +1180,43 @@ class ProotService : Service() {
                             cmd.add("${fakeFile.absolutePath}:${targetProcs[i]}")
                         }
                     }
+
+                    val effectiveWorkDir = if (File(ubuntuPath, "root").isDirectory) "/root" else "/"
+                    cmd.addAll(listOf("-w", effectiveWorkDir))
+
+                    val guestEnv = linkedMapOf(
+                        "PATH" to "/root/MaiBot/.venv/bin:/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                        "HOME" to "/root",
+                        "MAIBOT_PROC_ROLE" to "daemon",
+                        "TERM" to "xterm-256color",
+                        "COLORTERM" to "truecolor",
+                        "FORCE_COLOR" to "1",
+                        "CLICOLOR_FORCE" to "1",
+                        "CLICOLOR" to "1",
+                        "PYTHONUNBUFFERED" to "1",
+                        "PYTHONIOENCODING" to "utf-8",
+                        "PYTHON_COLORS" to "1",
+                        "RICH_FORCE_COLOR" to "1",
+                        "LOGURU_COLORIZE" to "true",
+                        "UV_COLOR" to "always",
+                        "UV_PROGRESS_MODE" to "visual",
+                        "UV_NO_PROGRESS" to "0",
+                        "UV_INDEX_URL" to uvIndexUrl,
+                        "PIP_NO_COLOR" to "0",
+                        "LANG" to "C.UTF-8",
+                        "LC_ALL" to "C.UTF-8",
+                        "UV_LINK_MODE" to "copy",
+                        "MAIBOT_LEGACY_0X_UPGRADE_CONFIRMED" to "1",
+                        "TMPDIR" to "/tmp",
+                        "TEMP" to "/tmp",
+                        "TMP" to "/tmp"
+                    )
+                    for ((k, v) in guestEnv) {
+                        cmd.add("-E")
+                        cmd.add("$k=$v")
+                    }
+
+                    cmd.add(ubuntuPath)
                     cmd.add("/bin/sh")
 
                     if (isStopped) return@launch
@@ -1180,32 +1224,10 @@ class ProotService : Service() {
                     val pb = ProcessBuilder(cmd)
                     pb.environment().apply {
                         put("PATH", "$binPath:/system/bin:/system/xbin")
-                        put("HOME", "/root")
-                        put("PROOT_TMP_DIR", tmpPath)
-                        put("PROOT_LOADER", "$binPath/loader")
-                        put("LD_LIBRARY_PATH", binPath)
+                        put("TMPDIR", tmpPath)
                         put("MAIBOT_PROC_ROLE", "daemon")
                         put("TERM", "xterm-256color")
                         put("COLORTERM", "truecolor")
-                        put("FORCE_COLOR", "1")
-                        put("CLICOLOR_FORCE", "1")
-                        put("CLICOLOR", "1")
-                        put("PYTHONUNBUFFERED", "1")
-                        put("PYTHONIOENCODING", "utf-8")
-                        put("PYTHON_COLORS", "1")
-                        put("RICH_FORCE_COLOR", "1")
-                        put("LOGURU_COLORIZE", "true")
-                        put("UV_COLOR", "always")
-                        put("UV_PROGRESS_MODE", "visual")
-                        put("UV_NO_PROGRESS", "0")
-                        put("UV_INDEX_URL", uvIndexUrl)
-                        put("PIP_NO_COLOR", "0")
-                        put("LANG", "C.UTF-8")
-                        put("LC_ALL", "C.UTF-8")
-                        put("MAIBOT_LEGACY_0X_UPGRADE_CONFIRMED", "1")
-                        put("TMPDIR", "/tmp")
-                        put("TEMP", "/tmp")
-                        put("TMP", "/tmp")
                     }
                     pb.redirectErrorStream(true)
                     if (isStopped) return@launch

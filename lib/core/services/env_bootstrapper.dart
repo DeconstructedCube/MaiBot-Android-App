@@ -47,9 +47,7 @@ class EnvBootstrapper {
     final List<({String soName, String targetName})> nativeFiles = [
       (soName: 'libbash.so', targetName: 'bash'),
       (soName: 'libbusybox.so', targetName: 'busybox'),
-      (soName: 'liblibtalloc.so.2.so', targetName: 'libtalloc.so.2'),
-      (soName: 'libloader.so', targetName: 'loader'),
-      (soName: 'libproot.so', targetName: 'proot'),
+      (soName: 'libchroot_ng.so', targetName: 'chroot-ng'),
       (soName: 'libsudo.so', targetName: 'sudo'),
     ];
     final String libPath = await getLibPath();
@@ -65,11 +63,28 @@ class EnvBootstrapper {
       ),
     );
 
-    // 处理 busybox 相关的符号链接，确保 proot 依赖的命令可用
+    // 清理旧版本遗留的 proot 相关软链接
+    await Future.wait(
+      const ['proot', 'loader', 'libtalloc.so.2'].map((oldName) async {
+        final oldPath = '${RuntimeEnvir.binPath}/$oldName';
+        final type = await FileSystemEntity.type(oldPath, followLinks: false);
+        if (type != FileSystemEntityType.notFound) {
+          try {
+            await Link(oldPath).delete();
+          } catch (_) {
+            try {
+              await File(oldPath).delete(recursive: true);
+            } catch (_) {}
+          }
+        }
+      }),
+    );
+
+    // 处理 busybox 相关的符号链接，确保容器运行时依赖的命令可用
     await createBusyboxLink();
   }
 
-  /// 创建 busybox 常用命令符号链接，确保 proot 运行时环境可用
+  /// 创建 busybox 常用命令符号链接，确保容器运行时环境可用
   static Future<void> createBusyboxLink() async {
     try {
       const List<String> links = [

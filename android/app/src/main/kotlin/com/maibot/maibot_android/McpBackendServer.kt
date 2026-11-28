@@ -897,32 +897,37 @@ class McpBackendServer(
 
     private suspend fun runProotCommand(command: String, workingDir: String, timeoutSec: Int): ProotResult {
         val paths = hostBridge.getPaths()
-        val prootBin = File(paths.binPath, "proot")
-        if (!prootBin.exists()) {
-            return ProotResult(false, "proot binary not found at ${prootBin.absolutePath}")
+        val runtimeBin = File(paths.binPath, "chroot-ng")
+        if (!runtimeBin.exists()) {
+            return ProotResult(false, "chroot-ng binary not found at ${runtimeBin.absolutePath}")
         }
         File(paths.tmpPath).mkdirs()
+        try {
+            android.system.Os.chmod(paths.tmpPath, 448)
+        } catch (_: Exception) {}
 
         val cmd = mutableListOf(
-            prootBin.absolutePath,
-            "-0",
-            "-r", paths.ubuntuPath,
-            "--link2symlink",
-            "-b", "/dev",
-            "-b", "/proc",
-            "-b", "/sys",
-            "-b", "${paths.tmpPath}:/tmp",
-            "-b", "${paths.tmpPath}:/dev/shm"
+            runtimeBin.absolutePath,
+            "-u",
+            "-l",
+            "--shared-proc"
+        )
+        if (File("/sys").exists()) {
+            cmd.addAll(listOf("-b", "/sys:/sys"))
+        }
+        cmd.addAll(
+            listOf(
+                "-b", "${paths.tmpPath}:/tmp",
+                "-b", "${paths.tmpPath}:/dev/shm"
+            )
         )
 
         val fakeProcs = arrayOf(
-            ".loadavg", ".stat", ".uptime", ".version", ".vmstat",
-            ".meminfo", ".cpuinfo",
+            ".vmstat", ".meminfo", ".cpuinfo",
             ".sysctl_entry_cap_last_cap", ".sysctl_inotify_max_user_watches"
         )
         val targetProcs = arrayOf(
-            "/proc/loadavg", "/proc/stat", "/proc/uptime", "/proc/version", "/proc/vmstat",
-            "/proc/meminfo", "/proc/cpuinfo",
+            "/proc/vmstat", "/proc/meminfo", "/proc/cpuinfo",
             "/proc/sys/kernel/cap_last_cap", "/proc/sys/fs/inotify/max_user_watches"
         )
         for (i in fakeProcs.indices) {
@@ -933,24 +938,43 @@ class McpBackendServer(
             }
         }
 
+        val relWorkDir = workingDir.trim().removePrefix("/")
+        val effectiveWorkDir = when {
+            relWorkDir.isEmpty() -> "/"
+            File(paths.ubuntuPath, relWorkDir).isDirectory -> if (workingDir.startsWith("/")) workingDir else "/$relWorkDir"
+            File(paths.ubuntuPath, "root").isDirectory -> "/root"
+            else -> "/"
+        }
+        cmd.addAll(listOf("-w", effectiveWorkDir))
+
+        val guestEnv = linkedMapOf(
+            "HOME" to "/root",
+            "PATH" to "/root/.local/bin:/root/MaiBot/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "MAIBOT_PROC_ROLE" to "mcp_exec",
+            "TERM" to "xterm-256color",
+            "LANG" to "C.UTF-8",
+            "LC_ALL" to "C.UTF-8",
+            "DEBIAN_FRONTEND" to "noninteractive",
+            "GIT_TERMINAL_PROMPT" to "0",
+            "TMPDIR" to "/tmp",
+            "TEMP" to "/tmp",
+            "TMP" to "/tmp"
+        )
+        for ((k, v) in guestEnv) {
+            cmd.add("-E")
+            cmd.add("$k=$v")
+        }
+
         val safeWorkDir = workingDir.replace("'", "'\\''")
         val wrappedCmd = "export PATH=/root/.local/bin:/root/MaiBot/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; " +
-            "cd '$safeWorkDir' 2>/dev/null || cd /root; $command"
-        cmd.addAll(listOf("-w", workingDir, "/bin/sh", "-c", wrappedCmd))
+            "cd '$safeWorkDir' 2>/dev/null || cd /root 2>/dev/null || cd /; $command"
+        cmd.addAll(listOf(paths.ubuntuPath, "/bin/sh", "-c", wrappedCmd))
 
         val pb = ProcessBuilder(cmd)
         pb.environment().apply {
-            put("PROOT_TMP_DIR", paths.tmpPath)
-            put("LD_LIBRARY_PATH", paths.binPath)
-            put("PROOT_LOADER", "${paths.binPath}/loader")
+            put("TMPDIR", paths.tmpPath)
             put("MAIBOT_PROC_ROLE", "mcp_exec")
-            put("LANG", "C.UTF-8")
-            put("LC_ALL", "C.UTF-8")
-            put("DEBIAN_FRONTEND", "noninteractive")
-            put("GIT_TERMINAL_PROMPT", "0")
-            put("TMPDIR", "/tmp")
-            put("TEMP", "/tmp")
-            put("TMP", "/tmp")
+            put("TERM", "xterm-256color")
         }
         pb.redirectErrorStream(true)
 

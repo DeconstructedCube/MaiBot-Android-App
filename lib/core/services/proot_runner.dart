@@ -25,14 +25,13 @@ class ProotExecResult {
   });
 }
 
-/// 统一 PRoot 环境参数构建与进程执行服务（单一事实源 SSOT）
+/// 统一容器运行时（fake-chroot-ng）环境参数构建与进程执行服务（单一事实源 SSOT）
 class ProotRunner {
-  /// 虚拟 /proc 映射表（供 Dart 与 Native 容器环境统一遵循）
+  /// 容器运行时可执行文件路径
+  static String get binaryPath => '${RuntimeEnvir.binPath}/chroot-ng';
+
+  /// 虚拟 /proc 补充映射表（chroot-ng 已内置合成 loadavg/stat/uptime/version，这里仅保留其余条目）
   static const List<List<String>> fakeProcEntries = [
-    ['.loadavg', '/proc/loadavg'],
-    ['.stat', '/proc/stat'],
-    ['.uptime', '/proc/uptime'],
-    ['.version', '/proc/version'],
     ['.vmstat', '/proc/vmstat'],
     ['.meminfo', '/proc/meminfo'],
     ['.cpuinfo', '/proc/cpuinfo'],
@@ -68,12 +67,11 @@ class ProotRunner {
     return proxyExports.toString();
   }
 
-  /// 获取统一的 PRoot 环境变量映射（强制对齐 COLUMNS=45 与镜像源配置）
+  /// 获取统一的容器内环境变量映射（通过 chroot-ng -E 注入 guest）
   static Map<String, String> getProotEnv({Map<String, String>? extraEnv}) {
     final env = <String, String>{
-      'PROOT_TMP_DIR': RuntimeEnvir.tmpPath,
-      'LD_LIBRARY_PATH': RuntimeEnvir.binPath,
-      'PROOT_LOADER': '${RuntimeEnvir.binPath}/loader',
+      'HOME': '/root',
+      'PATH': '/root/.local/bin:/root/MaiBot/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
       'TERM': 'xterm-256color',
       'COLORTERM': 'truecolor',
       'FORCE_COLOR': '1',
@@ -106,21 +104,59 @@ class ProotRunner {
     return env;
   }
 
-  /// 构建完整的 PRoot CLI 启动参数列表
+  /// 获取传给 chroot-ng 宿主进程自身的环境变量（用于宿主 TMPDIR 与进程角色追踪）
+  static Map<String, String> getHostEnv({Map<String, String>? extraEnv}) {
+    final env = <String, String>{
+      'TMPDIR': RuntimeEnvir.tmpPath,
+      'TERM': 'xterm-256color',
+      'COLORTERM': 'truecolor',
+    };
+    if (extraEnv != null) {
+      env.addAll(extraEnv);
+    }
+    return env;
+  }
+
+  static String _resolveEffectiveWorkDir(String workingDir) {
+    final trimmed = workingDir.trim();
+    if (trimmed.isEmpty || trimmed == '/') {
+      return '/';
+    }
+    final normalized = trimmed.startsWith('/') ? trimmed : '/$trimmed';
+    if (Directory('${scripts.ubuntuPath}$normalized').existsSync()) {
+      return normalized;
+    }
+    if (Directory('${scripts.ubuntuPath}/root').existsSync()) {
+      return '/root';
+    }
+    return '/';
+  }
+
+  /// 构建完整的 chroot-ng CLI 启动参数列表
   static List<String> buildProotArgs({
     String scriptCommand = '',
     String workingDir = '/root',
     bool isInteractive = false,
+    bool enableRewrite = false,
+    Map<String, String>? extraEnv,
   }) {
     Directory(RuntimeEnvir.tmpPath).createSync(recursive: true);
     final procBinds = getFakeProcBindings();
     final proxyScript = getProxyExportScript();
+    final effectiveWorkDir = _resolveEffectiveWorkDir(workingDir);
+    final guestEnv = getProotEnv(extraEnv: extraEnv);
+    final envArgs = <String>[];
+    guestEnv.forEach((key, value) {
+      if (key.isNotEmpty && !key.contains('=')) {
+        envArgs.addAll(['-E', '$key=$value']);
+      }
+    });
 
     final innerShellCommand = StringBuffer();
     innerShellCommand.write('export PATH=/root/.local/bin:/root/MaiBot/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; ');
     innerShellCommand.write(proxyScript);
     innerShellCommand.write('mkdir -p /tmp /var/tmp; ');
-    innerShellCommand.write('cd $workingDir; ');
+    innerShellCommand.write('cd $workingDir 2>/dev/null || cd /root 2>/dev/null || cd /; ');
 
     if (isInteractive) {
       innerShellCommand.write(
@@ -142,37 +178,40 @@ class ProotRunner {
     }
 
     return [
-      '-0',
-      '-r',
-      scripts.ubuntuPath,
-      '--link2symlink',
-      '-b', '/dev',
-      '-b', '/proc',
-      '-b', '/sys',
+      '-u',
+      '-l',
+      if (enableRewrite || isInteractive) '-R',
+      '--shared-proc',
+      if (Directory('/sys').existsSync()) ...['-b', '/sys:/sys'],
       '-b', '${RuntimeEnvir.tmpPath}:/tmp',
       '-b', '${RuntimeEnvir.tmpPath}:/dev/shm',
       ...procBinds,
-      '-w', workingDir,
+      '-w', effectiveWorkDir,
+      ...envArgs,
+      scripts.ubuntuPath,
       '/bin/sh', '-c',
       innerShellCommand.toString(),
     ];
   }
 
-  /// 在 PRoot 中执行单次命令并获取完整执行结果与流式日志
+  /// 在容器中执行单次命令并获取完整执行结果与流式日志
   static Future<ProotExecResult> runCommand(
     String command, {
     Function(String)? onLog,
     Duration timeout = const Duration(minutes: 10),
     String workingDir = '/root',
     Map<String, String>? extraEnv,
+    bool enableRewrite = false,
   }) async {
-    final prootPath = '${RuntimeEnvir.binPath}/proot';
+    final prootPath = binaryPath;
     final args = buildProotArgs(
       scriptCommand: command,
       workingDir: workingDir,
       isInteractive: false,
+      enableRewrite: enableRewrite,
+      extraEnv: extraEnv,
     );
-    final env = getProotEnv(extraEnv: extraEnv);
+    final env = getHostEnv(extraEnv: extraEnv);
 
     final stdoutBuffer = StringBuffer();
     final stderrBuffer = StringBuffer();

@@ -600,7 +600,8 @@ class MainActivity : FragmentActivity() {
                         val lowerComm = comm.lowercase()
                         val isAppPid = appPidSet.contains(pid)
                         val isContainerProc = !isAppPid && (
-                            lowerComm.contains("proot") ||
+                            lowerComm.contains("chroot-ng") ||
+                                lowerComm.contains("proot") ||
                                 lowerComm.contains("python") ||
                                 lowerComm == "uv" ||
                                 lowerComm == "uvx" ||

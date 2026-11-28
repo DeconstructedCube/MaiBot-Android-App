@@ -56,19 +56,44 @@ void main() {
         });
 
         final env = ProotRunner.getProotEnv();
-        expect(env['PROOT_TMP_DIR'], '${tmp.path}/tmp');
-        expect(env['PROOT_LOADER'], '${tmp.path}/bin/loader');
+        expect(env['HOME'], '/root');
+        expect(env['TMPDIR'], '/tmp');
         expect(env['MAIBOT_LEGACY_0X_UPGRADE_CONFIRMED'], '1');
+
+        final hostEnv = ProotRunner.getHostEnv(
+          extraEnv: {'MAIBOT_PROC_ROLE': 'test_runner'},
+        );
+        expect(hostEnv['TMPDIR'], '${tmp.path}/tmp');
+        expect(hostEnv['MAIBOT_PROC_ROLE'], 'test_runner');
+        expect(ProotRunner.binaryPath, '${tmp.path}/bin/chroot-ng');
+
+        final rootfsDir = Directory(
+          '${tmp.path}/usr/var/lib/proot-distro/installed-rootfs/ubuntu/root/MaiBot',
+        )..createSync(recursive: true);
+        expect(rootfsDir.existsSync(), isTrue);
 
         final args = ProotRunner.buildProotArgs(
           scriptCommand: 'echo ok',
           workingDir: '/root/MaiBot',
           isInteractive: false,
         );
-        expect(args, containsAllInOrder(['-w', '/root/MaiBot', '/bin/sh', '-c']));
-        expect(args.last, contains('cd /root/MaiBot; echo ok'));
+        expect(args, containsAllInOrder(['-u', '-l', '--shared-proc']));
+        expect(args, containsAllInOrder(['-w', '/root/MaiBot']));
+        expect(
+          args,
+          containsAllInOrder([
+            '${tmp.path}/usr/var/lib/proot-distro/installed-rootfs/ubuntu',
+            '/bin/sh',
+            '-c',
+          ]),
+        );
+        expect(args, contains('-E'));
+        expect(args, contains('MAIBOT_LEGACY_0X_UPGRADE_CONFIRMED=1'));
+        expect(args.last, contains('cd /root/MaiBot'));
+        expect(args.last, contains('echo ok'));
 
         final interactiveArgs = ProotRunner.buildProotArgs(isInteractive: true);
+        expect(interactiveArgs, contains('-R'));
         expect(interactiveArgs.last, contains('shopt -s checkwinsize'));
       } finally {
         tmp.deleteSync(recursive: true);
