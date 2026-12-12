@@ -583,25 +583,26 @@ class MainActivity : FragmentActivity() {
         var containerProcessCount = 0
 
         try {
+            val myUid = android.os.Process.myUid()
             val procDirs = File("/proc").listFiles { f ->
                 f.isDirectory && f.name.all { it.isDigit() }
             }
             if (procDirs != null) {
                 for (dir in procDirs) {
                     val pid = dir.name.toIntOrNull() ?: continue
+                    try {
+                        if (Os.stat(dir.absolutePath).st_uid != myUid) continue
+                    } catch (_: Exception) {
+                        continue
+                    }
                     val statFile = File(dir, "stat")
                     if (!statFile.canRead()) continue
                     try {
-                        val statText = statFile.readText()
-                        val rParen = statText.lastIndexOf(')')
-                        if (rParen <= 0 || rParen + 2 >= statText.length) continue
-                        val commStart = statText.indexOf('(')
-                        val comm = if (commStart in 0 until rParen) statText.substring(commStart + 1, rParen) else ""
-                        val lowerComm = comm.lowercase()
+                        val parsed = ContainerRuntimeSpec.parseProcStat(statFile.readText()) ?: continue
+                        val lowerComm = parsed.comm.lowercase()
                         val isAppPid = appPidSet.contains(pid)
                         val isContainerProc = !isAppPid && (
                             lowerComm.contains("chroot-ng") ||
-                                lowerComm.contains("proot") ||
                                 lowerComm.contains("python") ||
                                 lowerComm == "uv" ||
                                 lowerComm == "uvx" ||
@@ -612,12 +613,7 @@ class MainActivity : FragmentActivity() {
                             )
                         if (!isAppPid && !isContainerProc) continue
 
-                        val rest = statText.substring(rParen + 2).trim().split(Regex("\\s+"))
-                        if (rest.size > 12) {
-                            val utime = rest[11].toLongOrNull() ?: 0L
-                            val stime = rest[12].toLongOrNull() ?: 0L
-                            totalProcJiffies += (utime + stime)
-                        }
+                        totalProcJiffies += (parsed.utime + parsed.stime)
 
                         if (isContainerProc) {
                             containerProcessCount++

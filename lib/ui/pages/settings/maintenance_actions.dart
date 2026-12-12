@@ -226,24 +226,36 @@ class MaintenanceActions {
     }
 
     BuildContext? loadingCtx;
+    bool dialogDismissed = false;
+    final canCloseDialog = false.obs;
     unawaited(
       showAppDialog<void>(
         barrierDismissible: false,
         builder: (ctx) {
           loadingCtx = ctx;
-          return const PopScope(
-            canPop: false,
-            child: Center(
-              child: Card(
-                child: Padding(
-                  padding: EdgeInsets.symmetric(horizontal: 24, vertical: 20),
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      CircularProgressIndicator(),
-                      SizedBox(height: 16),
-                      Text('正在停止后台服务并退出...', style: TextStyle(fontSize: 14)),
-                    ],
+          if (dialogDismissed) {
+            canCloseDialog.value = true;
+            WidgetsBinding.instance.addPostFrameCallback((_) {
+              if (ctx.mounted) {
+                Navigator.of(ctx).pop();
+              }
+            });
+          }
+          return Obx(
+            () => PopScope(
+              canPop: canCloseDialog.value,
+              child: const Center(
+                child: Card(
+                  child: Padding(
+                    padding: EdgeInsets.symmetric(horizontal: 24, vertical: 20),
+                    child: Column(
+                      mainAxisSize: MainAxisSize.min,
+                      children: [
+                        CircularProgressIndicator(),
+                        SizedBox(height: 16),
+                        Text('正在停止后台服务并退出...', style: TextStyle(fontSize: 14)),
+                      ],
+                    ),
                   ),
                 ),
               ),
@@ -260,6 +272,8 @@ class MaintenanceActions {
       try {
         await BackendProcessManager.stopService();
       } catch (_) {}
+      dialogDismissed = true;
+      canCloseDialog.value = true;
       final ctx = loadingCtx;
       if (ctx != null && ctx.mounted) {
         Navigator.of(ctx).pop();

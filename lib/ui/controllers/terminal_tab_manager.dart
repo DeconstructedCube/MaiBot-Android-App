@@ -24,6 +24,7 @@ class TerminalTab {
   final StreamSubscription? outputSubscription;
   final StreamSubscription? stderrSubscription;
   final Process? process;
+  final void Function()? onDispose;
 
   TerminalTab({
     required this.id,
@@ -34,9 +35,11 @@ class TerminalTab {
     this.outputSubscription,
     this.stderrSubscription,
     this.process,
+    this.onDispose,
   });
 
   void dispose() {
+    onDispose?.call();
     outputSubscription?.cancel();
     stderrSubscription?.cancel();
     try {
@@ -215,21 +218,24 @@ class TerminalTabManager extends GetxController {
       int lastCols = 0;
       Timer? resizeDebounce;
       bool initialSized = false;
+      bool tabDisposed = false;
       // 仅在列宽实质变化（如横竖屏切换）时同步 stty，避免软键盘升降导致行高变化污染交互编辑器/命令行
       newTerminal.onResize = (width, height, pixelWidth, pixelHeight) {
-        if (!initialSized || width == lastCols || width <= 0 || height <= 0) {
+        if (tabDisposed || !initialSized || width == lastCols || width <= 0 || height <= 0) {
           return;
         }
         lastCols = width;
         resizeDebounce?.cancel();
         resizeDebounce = Timer(const Duration(milliseconds: 350), () {
+          if (tabDisposed) return;
           try {
             process.stdin.add(utf8.encode('stty cols $width rows $height 2>/dev/null\n'));
           } catch (_) {}
         });
       };
 
-      Future.delayed(const Duration(milliseconds: 220), () {
+      final initResizeTimer = Timer(const Duration(milliseconds: 220), () {
+        if (tabDisposed) return;
         try {
           final cols = newTerminal.viewWidth > 0 ? newTerminal.viewWidth : 80;
           final rows = newTerminal.viewHeight > 0 ? newTerminal.viewHeight : 24;
@@ -267,6 +273,11 @@ class TerminalTabManager extends GetxController {
         outputSubscription: subStdout,
         stderrSubscription: subStderr,
         process: process,
+        onDispose: () {
+          tabDisposed = true;
+          initResizeTimer.cancel();
+          resizeDebounce?.cancel();
+        },
       );
 
       tabs.add(newTab);

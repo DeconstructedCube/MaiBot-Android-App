@@ -128,7 +128,9 @@ class UpdateChecker {
             }
           }
         } catch (e) {
-          Log.w('镜像源 $url 请求失败: $e', tag: 'MaiBot');
+          if (!completer.isCompleted) {
+            Log.w('镜像源 $url 请求失败: $e', tag: 'MaiBot');
+          }
         } finally {
           remaining--;
           if (remaining == 0 && !completer.isCompleted) {

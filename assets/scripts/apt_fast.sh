@@ -12,6 +12,7 @@ case "$1" in
     install|reinstall|dist-upgrade|upgrade|build-dep|source)
         TMP_URI_FILE="/tmp/apt-fast-$$.uris"
         TMP_LIST_FILE="/tmp/apt-fast-$$.list"
+        trap 'rm -f "$TMP_URI_FILE" "$TMP_LIST_FILE"' EXIT
         mkdir -p /var/cache/apt/archives/partial
         if "$APT_REAL" --print-uris -y "$@" > "$TMP_URI_FILE" 2>/dev/null; then
             awk '{

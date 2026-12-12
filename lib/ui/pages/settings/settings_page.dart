@@ -258,9 +258,11 @@ class _SettingsPageState extends State<SettingsPage> {
                       color: theme.colorScheme.onSurfaceVariant,
                     ),
                     onTap: () {
-                      widget.maiBotController.loadRequest(
-                        Uri.parse('http://127.0.0.1:${homeController.activeWebPort.value}'),
-                      );
+                      final entryUrl = homeController.activeWebEntryUrl.value;
+                      final targetUrl = entryUrl.isNotEmpty
+                          ? entryUrl
+                          : 'http://127.0.0.1:${homeController.activeWebPort.value}';
+                      widget.maiBotController.loadRequest(Uri.parse(targetUrl));
                       widget.onNavigate(0);
                       Get.snackbar(
                         '已跳转',

@@ -158,19 +158,18 @@ class InstallerService {
               .listen(
                 (_) {
                   extractedFiles++;
-                  final double ratio = (extractedFiles / totalRootfsFiles).clamp(0.0, 1.0);
+                  final double ratio = (extractedFiles / totalRootfsFiles).clamp(0.0, 0.99);
                   final int currentPctInt = (ratio * 100).toInt();
 
-                  if (extractedFiles % 100 == 0 || extractedFiles == totalRootfsFiles) {
+                  if (extractedFiles % 100 == 0) {
                     final String pct = (ratio * 100).toStringAsFixed(1);
                     onProgress('解压系统文件 $pct%...', ratio);
                   }
 
-                  if ((currentPctInt > lastLoggedPct && currentPctInt % 10 == 0) ||
-                      extractedFiles == totalRootfsFiles) {
+                  if (currentPctInt > lastLoggedPct && currentPctInt % 10 == 0) {
                     lastLoggedPct = currentPctInt;
                     final String pct = (ratio * 100).toStringAsFixed(1);
-                    onLog('\x1b[32m[解压]\x1b[0m $pct% ($extractedFiles/$totalRootfsFiles)\r\n');
+                    onLog('\x1b[32m[解压]\x1b[0m $pct% ($extractedFiles)\r\n');
                   }
                 },
                 onDone: () {
@@ -476,18 +475,6 @@ class InstallerService {
 
       final procDir = Directory('${scripts.ubuntuPath}/proc');
       await procDir.create(recursive: true);
-      final loadavg = File('${procDir.path}/.loadavg');
-      if (!await loadavg.exists()) {
-        await loadavg.writeAsString('0.12 0.07 0.02 2/165 765\n');
-      }
-      final stat = File('${procDir.path}/.stat');
-      if (!await stat.exists()) {
-        await stat.writeAsString('cpu  1957 0 2877 93280 262 342 254 87 0 0\n');
-      }
-      final uptime = File('${procDir.path}/.uptime');
-      if (!await uptime.exists()) {
-        await uptime.writeAsString('12345.67 890.12\n');
-      }
       final vmstat = File('${procDir.path}/.vmstat');
       if (!await vmstat.exists()) {
         await vmstat.writeAsString('nr_free_pages 100000\n');

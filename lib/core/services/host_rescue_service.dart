@@ -5,6 +5,7 @@ import 'dart:math';
 import '../utils/runtime_envir.dart';
 
 import '../constants/scripts.dart' as scripts;
+import '../utils/app_log.dart';
 import '../utils/file_utils.dart';
 import 'backend_process_manager.dart';
 
@@ -219,6 +220,12 @@ trust_xff = false
       if (terminalLogText != null && terminalLogText.isNotEmpty) {
         await File('${stagingDir.path}/app_terminal.log')
             .writeAsString(terminalLogText);
+      }
+
+      final appLogs = Log.dumpRecentLogs();
+      if (appLogs.isNotEmpty) {
+        await File('${stagingDir.path}/app_flutter.log')
+            .writeAsString(appLogs);
       }
 
       for (final rel in ['host/config.toml', 'host/registry.sqlite3']) {

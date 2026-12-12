@@ -40,11 +40,6 @@ class HomeController extends GetxController with WidgetsBindingObserver {
 
   late Terminal terminal = Terminal(
     maxLines: 5000,
-    onOutput: (data) {
-      try {
-        maibotClient.socket?.add(utf8.encode(data));
-      } catch (_) {}
-    },
     onResize: (width, height, pixelWidth, pixelHeight) {
       Log.d('maibot terminal resize: $width x $height', tag: 'HomeController');
     },
@@ -64,6 +59,7 @@ class HomeController extends GetxController with WidgetsBindingObserver {
   final RxString maiBotTokenSource = ''.obs;
   final RxInt activeWebPort = Ports.maibotWeb.obs;
   final RxString activeWebEntryUrl = ''.obs;
+  final RxInt webReadyVersion = 0.obs;
   Worker? _maibotStateWorker;
   void _syncProgressFromLifecycle() {
     progressTracker.updateFromStateMachine(
@@ -108,6 +104,7 @@ class HomeController extends GetxController with WidgetsBindingObserver {
       if (!replaying) {
         activeWebEntryUrl.value = parsedUrl;
         lifecycle.markPortsReady(message: 'MaiBot Web 服务已就绪');
+        webReadyVersion.value++;
         _syncProgressFromLifecycle();
         unawaited(reloadTokensFromDisk().whenComplete(_checkAndNavigateToWebview));
         Future.delayed(const Duration(milliseconds: 2000), () => update());
@@ -173,6 +170,7 @@ class HomeController extends GetxController with WidgetsBindingObserver {
           Log.i('有界探测命中 Web 端口 127.0.0.1:$port，标记端口就绪', tag: 'MaiBot');
           activeWebPort.value = port;
           lifecycle.markPortsReady();
+          webReadyVersion.value++;
           _syncProgressFromLifecycle();
           unawaited(reloadTokensFromDisk().whenComplete(_checkAndNavigateToWebview));
         },
@@ -218,6 +216,7 @@ class HomeController extends GetxController with WidgetsBindingObserver {
     // 区分原生守护进程（PTY 20001）与业务 Web 端口（8001/6185）
     if (await BackendProcessManager.isDaemonRunning()) {
       Log.i('检测到原生守护进程已在运行，跳过安装流水线直接连接', tag: 'MaiBot');
+      unawaited(MirrorRegistry.ensureMirrorsProbed());
       lifecycle.markBackendRequested(message: '正在恢复后台运行会话...');
       await reloadTokensFromDisk();
       final probePorts = await _resolveProbePorts();
@@ -228,6 +227,7 @@ class HomeController extends GetxController with WidgetsBindingObserver {
       if (hitPort != null) {
         activeWebPort.value = hitPort;
         lifecycle.markPortsReady();
+        webReadyVersion.value++;
       } else {
         _startWebPortProbe();
       }
@@ -276,6 +276,8 @@ class HomeController extends GetxController with WidgetsBindingObserver {
       Log.e('安装流水线执行失败', tag: 'MaiBot');
       return;
     }
+
+    unawaited(MirrorRegistry.ensureMirrorsProbed());
 
     if (InstallerService.lastInstallWasFresh) {
       final backups = await BackupService.getAvailableBackupsAsync();
@@ -332,6 +334,9 @@ class HomeController extends GetxController with WidgetsBindingObserver {
         activeWebEntryUrl.value = '';
       } else if (state == ProcessState.running) {
         unawaited(reloadTokensFromDisk());
+        if (webviewController.webviewHasOpen && activeWebEntryUrl.value.isEmpty) {
+          _startWebPortProbe();
+        }
         _checkAndNavigateToWebview();
       }
     });

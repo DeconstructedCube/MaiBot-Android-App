@@ -1,6 +1,9 @@
 package com.maibot.maibot_android
 
 import android.content.Context
+import android.os.Process
+import android.system.Os
+import android.system.OsConstants
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
@@ -39,9 +42,13 @@ import kotlinx.serialization.json.put
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.RandomAccessFile
+import java.net.InetSocketAddress
+import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.security.SecureRandom
+import java.util.UUID
 import java.util.concurrent.atomic.AtomicLong
 
 data class McpConfig(
@@ -66,6 +73,10 @@ data class McpRuntimeStatus(
 
 object McpPrefsStore {
     private val rng = SecureRandom()
+    private var cachedConfigPath: String = ""
+    private var cachedConfigMtime: Long = -1L
+    private var cachedConfigLength: Long = -1L
+    private var cachedConfig: McpConfig? = null
 
     private fun prefDir(context: Context): File = File(context.filesDir, ".backend_prefs").apply {
         if (!exists()) mkdirs()
@@ -83,14 +94,20 @@ object McpPrefsStore {
 
     private fun writeAtomic(file: File, content: String) {
         file.parentFile?.mkdirs()
-        val tmp = File(file.parentFile, "${file.name}.tmp")
-        tmp.writeText(content, StandardCharsets.UTF_8)
-        if (file.exists()) {
-            file.delete()
-        }
-        if (!tmp.renameTo(file)) {
-            file.writeText(content, StandardCharsets.UTF_8)
+        val tmp = File(file.parentFile, "${file.name}.${Process.myPid()}.tmp")
+        try {
+            tmp.writeText(content, StandardCharsets.UTF_8)
+            try {
+                Os.rename(tmp.absolutePath, file.absolutePath)
+            } catch (_: Exception) {
+                if (!tmp.renameTo(file)) {
+                    file.writeText(content, StandardCharsets.UTF_8)
+                    tmp.delete()
+                }
+            }
+        } catch (e: Exception) {
             tmp.delete()
+            throw e
         }
     }
 
@@ -102,6 +119,15 @@ object McpPrefsStore {
             saveConfig(context, initial)
             return initial
         }
+
+        val path = file.absolutePath
+        val mtime = file.lastModified()
+        val length = file.length()
+        val cached = cachedConfig
+        if (cached != null && path == cachedConfigPath && mtime == cachedConfigMtime && length == cachedConfigLength) {
+            return cached
+        }
+
         return try {
             val obj = JSONObject(file.readText(StandardCharsets.UTF_8))
             var token = obj.optString("token", "").trim()
@@ -125,7 +151,14 @@ object McpPrefsStore {
                 rootScope = scope,
                 protectSecrets = obj.optBoolean("protectSecrets", true)
             )
-            if (needsSave) saveConfig(context, cfg)
+            if (needsSave) {
+                saveConfig(context, cfg)
+            } else {
+                cachedConfigPath = path
+                cachedConfigMtime = mtime
+                cachedConfigLength = length
+                cachedConfig = cfg
+            }
             cfg
         } catch (_: Exception) {
             val fallback = McpConfig(token = generateToken())
@@ -139,17 +172,23 @@ object McpPrefsStore {
         val safePort = if (config.port in 1024..65535) config.port else 18081
         val safeToken = config.token.trim().ifEmpty { generateToken() }
         val safeScope = if (config.rootScope == "ubuntu") "ubuntu" else "maibot"
+        val normalized = config.copy(port = safePort, token = safeToken, rootScope = safeScope)
         val obj = JSONObject().apply {
-            put("enabled", config.enabled)
-            put("port", safePort)
-            put("token", safeToken)
-            put("allowWrite", config.allowWrite)
-            put("allowExec", config.allowExec)
-            put("allowServiceControl", config.allowServiceControl)
-            put("rootScope", safeScope)
-            put("protectSecrets", config.protectSecrets)
+            put("enabled", normalized.enabled)
+            put("port", normalized.port)
+            put("token", normalized.token)
+            put("allowWrite", normalized.allowWrite)
+            put("allowExec", normalized.allowExec)
+            put("allowServiceControl", normalized.allowServiceControl)
+            put("rootScope", normalized.rootScope)
+            put("protectSecrets", normalized.protectSecrets)
         }
-        writeAtomic(File(prefDir(context), "mcp_config.json"), obj.toString(2))
+        val file = File(prefDir(context), "mcp_config.json")
+        writeAtomic(file, obj.toString(2))
+        cachedConfigPath = file.absolutePath
+        cachedConfigMtime = file.lastModified()
+        cachedConfigLength = file.length()
+        cachedConfig = normalized
     }
 
     @Synchronized
@@ -220,6 +259,8 @@ class McpBackendServer(
     private var lastToolName: String = ""
     @Volatile
     private var lastToolAtMs: Long = 0L
+    @Volatile
+    private var lastStatusFlushMs: Long = 0L
 
     @Synchronized
     fun isRunning(): Boolean = engine != null
@@ -231,7 +272,6 @@ class McpBackendServer(
             return
         }
         if (engine != null && currentBoundPort == config.port) {
-            // Token/permission flags are read dynamically from McpPrefsStore on every request.
             publishStatus(running = true, port = currentBoundPort, lastError = "")
             return
         }
@@ -290,9 +330,13 @@ class McpBackendServer(
 
     private fun recordToolCall(toolName: String) {
         requestCounter.incrementAndGet()
+        val now = System.currentTimeMillis()
         lastToolName = toolName
-        lastToolAtMs = System.currentTimeMillis()
-        publishStatus(running = engine != null, port = currentBoundPort, lastError = "")
+        lastToolAtMs = now
+        if (now - lastStatusFlushMs >= 1000L) {
+            lastStatusFlushMs = now
+            publishStatus(running = engine != null, port = currentBoundPort, lastError = "")
+        }
     }
 
     private fun constantTimeEquals(a: String, b: String): Boolean {
@@ -341,7 +385,7 @@ class McpBackendServer(
         val server = Server(
             serverInfo = Implementation(
                 name = "maibot-android-mcp",
-                version = "1.0.0",
+                version = "1.1.0",
                 title = "MaiBot Android Backend MCP"
             ),
             options = ServerOptions(
@@ -349,7 +393,7 @@ class McpBackendServer(
                     tools = ServerCapabilities.Tools(listChanged = false)
                 )
             ),
-            instructions = "MaiBot Android :backend MCP server for container inspection, file access, logs, PRoot shell execution, and service control."
+            instructions = "MaiBot Android :backend MCP server for Ubuntu container inspection, sandboxed file read/edit/write, logs, chroot-ng shell execution, and service control."
         )
 
         registerTools(server)
@@ -377,17 +421,32 @@ class McpBackendServer(
     }
 
     private fun isSecretPath(ubuntuRoot: File, targetCanonical: String): Boolean {
-        val maibotRoot = File(ubuntuRoot, "root/MaiBot").canonicalPath
+        val ubuntuCanonical = runCatching { ubuntuRoot.canonicalPath }.getOrDefault(ubuntuRoot.absolutePath)
+        val gitCreds = File(ubuntuCanonical, "root/.git-credentials").path
+        if (targetCanonical == gitCreds) return true
+
+        val maibotRoot = File(ubuntuCanonical, "root/MaiBot").path
         val rel = if (targetCanonical.startsWith("$maibotRoot${File.separator}")) {
             targetCanonical.substring(maibotRoot.length + 1).replace(File.separatorChar, '/')
         } else {
             return false
         }
         return rel == "host/webui.json" ||
+            rel.startsWith("host/webui.json.") ||
             rel == "host/sessions.sqlite3" ||
-            rel == "host/sessions.sqlite3-wal" ||
-            rel == "host/sessions.sqlite3-shm" ||
-            rel == "data/webui.json"
+            rel.startsWith("host/sessions.sqlite3-") ||
+            rel == "data/webui.json" ||
+            rel.startsWith("data/webui.json.")
+    }
+
+    private fun pathEntryExistsIncludingSymlink(file: File): Boolean {
+        if (file.exists()) return true
+        return try {
+            Os.lstat(file.absolutePath)
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun resolveSandboxPath(cfg: McpConfig, rawPath: String?): Result<File> {
@@ -401,7 +460,6 @@ class McpBackendServer(
 
         val cleaned = (rawPath ?: "").trim().ifEmpty { "." }
         val candidate = if (cleaned.startsWith("/")) {
-            // Treat container-absolute paths (e.g. /root/MaiBot/...) cleanly
             val ubuntuRelative = cleaned.removePrefix("/")
             File(ubuntuRoot, ubuntuRelative)
         } else {
@@ -409,14 +467,13 @@ class McpBackendServer(
         }
 
         val resolved = try {
-            // For non-existent files (write), canonicalize the nearest existing ancestor + remaining path
-            if (candidate.exists()) {
+            if (pathEntryExistsIncludingSymlink(candidate)) {
                 candidate.canonicalFile
             } else {
                 var probe: File? = candidate.parentFile
                 val tail = ArrayDeque<String>()
                 tail.addFirst(candidate.name)
-                while (probe != null && !probe.exists()) {
+                while (probe != null && !pathEntryExistsIncludingSymlink(probe)) {
                     tail.addFirst(probe.name)
                     probe = probe.parentFile
                 }
@@ -446,17 +503,97 @@ class McpBackendServer(
         return Result.success(resolved)
     }
 
+    private fun isLikelyBinary(file: File): Boolean {
+        val lower = file.name.lowercase()
+        if (lower.endsWith(".sqlite3") || lower.endsWith(".db") || lower.endsWith(".png") ||
+            lower.endsWith(".jpg") || lower.endsWith(".jpeg") || lower.endsWith(".webp") ||
+            lower.endsWith(".gif") || lower.endsWith(".tar.gz") || lower.endsWith(".gz") ||
+            lower.endsWith(".xz") || lower.endsWith(".zip") || lower.endsWith(".whl") ||
+            lower.endsWith(".so") || lower.endsWith(".pyc") || lower.endsWith(".o") ||
+            lower.endsWith(".a")
+        ) {
+            return true
+        }
+        return try {
+            val buf = ByteArray(2048)
+            val n = file.inputStream().use { it.read(buf) }
+            for (i in 0 until n) {
+                if (buf[i] == 0.toByte()) return true
+            }
+            false
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun writeFileAtomic(target: File, content: String) {
+        target.parentFile?.mkdirs()
+        val tmp = File(target.parentFile, ".${target.name}.${Process.myPid()}.mcp.tmp")
+        try {
+            tmp.writeText(content, StandardCharsets.UTF_8)
+            try {
+                Os.rename(tmp.absolutePath, target.absolutePath)
+            } catch (_: Exception) {
+                if (!tmp.renameTo(target)) {
+                    target.writeText(content, StandardCharsets.UTF_8)
+                    tmp.delete()
+                }
+            }
+        } catch (e: Exception) {
+            tmp.delete()
+            throw e
+        }
+    }
+
+    private fun probeTcpPort(port: Int, timeoutMs: Int = 250): Boolean {
+        return try {
+            Socket().use { sock ->
+                sock.connect(InetSocketAddress("127.0.0.1", port), timeoutMs)
+                true
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun collectStaleLocks(ubuntuPath: String, tmpPath: String, daemonAlive: Boolean): List<String> {
+        if (daemonAlive) return emptyList()
+        return ContainerRuntimeSpec.collectStaleLockFiles(ubuntuPath, tmpPath).map { it.first }
+    }
+
+    private fun readTailUtf8Lines(file: File, maxBytes: Int = 512 * 1024): String {
+        val len = file.length()
+        if (len <= 0L) return ""
+        val startOffset = (len - maxBytes).coerceAtLeast(0L)
+        RandomAccessFile(file, "r").use { raf ->
+            raf.seek(startOffset)
+            val remaining = (len - startOffset).toInt()
+            val bytes = ByteArray(remaining)
+            raf.readFully(bytes)
+            var sliceStart = 0
+            if (startOffset > 0L) {
+                // Advance past the first newline so we never split a UTF-8 char or emit a partial leading line
+                val nlIdx = bytes.indexOf('\n'.code.toByte())
+                if (nlIdx >= 0 && nlIdx + 1 < bytes.size) {
+                    sliceStart = nlIdx + 1
+                }
+            }
+            return String(bytes, sliceStart, bytes.size - sliceStart, StandardCharsets.UTF_8)
+        }
+    }
+
     private fun registerTools(server: Server) {
         server.addTool(
             name = "service_status",
-            description = "Get MaiBot daemon state, PID, WebUI port, workspace layout, and MCP permissions.",
+            description = "Get MaiBot daemon state, PID, WebUI reachability, bots, stale locks, disk space, and MCP permissions.",
             inputSchema = ToolSchema(properties = buildJsonObject {}),
             toolAnnotations = ToolAnnotations(readOnlyHint = true)
         ) { _ ->
             recordToolCall("service_status")
             val cfg = McpPrefsStore.loadConfig(context)
+            val paths = hostBridge.getPaths()
             val snapshot = hostBridge.getServiceSnapshotJson()
-            val ubuntuRoot = File(hostBridge.getPaths().ubuntuPath)
+            val ubuntuRoot = File(paths.ubuntuPath)
             val maibotRoot = File(ubuntuRoot, "root/MaiBot")
             val hostConfig = File(maibotRoot, "host/config.toml")
             var webPort = 8001
@@ -467,8 +604,32 @@ class McpBackendServer(
                     if (it in 1..65535) webPort = it
                 }
             }
+
+            val webReachable = withContext(Dispatchers.IO) { probeTcpPort(webPort) }
+            val botsArr = JSONArray()
+            File(maibotRoot, "bots").listFiles()?.sortedBy { it.name }?.forEach { botDir ->
+                if (botDir.isDirectory) {
+                    botsArr.put(JSONObject().apply {
+                        put("id", botDir.name)
+                        put("hasConfig", File(botDir, "config/bot_config.toml").exists())
+                        put("hasInstanceLock", File(botDir, "temp/instance.lock").exists())
+                        put("hasWorkerLog", File(botDir, "temp/worker-console.log").exists())
+                    })
+                }
+            }
+            val daemonAlive = snapshot.optBoolean("alive", false)
+            val staleLocks = collectStaleLocks(paths.ubuntuPath, paths.tmpPath, daemonAlive)
+
+            snapshot.put("runtime", "fake-chroot-ng")
             snapshot.put("webPort", webPort)
+            snapshot.put("webReachable", webReachable)
             snapshot.put("maibotInstalled", File(maibotRoot, "bot.py").exists())
+            snapshot.put("diskFreeMb", ubuntuRoot.usableSpace / (1024L * 1024L))
+            snapshot.put("bots", botsArr)
+            snapshot.put("staleLockCount", staleLocks.size)
+            if (staleLocks.isNotEmpty()) {
+                snapshot.put("staleLocks", JSONArray(staleLocks))
+            }
             snapshot.put("mcp", JSONObject().apply {
                 put("port", cfg.port)
                 put("rootScope", cfg.rootScope)
@@ -482,7 +643,7 @@ class McpBackendServer(
 
         server.addTool(
             name = "logs_tail",
-            description = "Read recent MaiBot PTY console logs (default) or a bot/root log file.",
+            description = "Read recent MaiBot PTY console logs (default) or a log file (e.g. bots/<id>/temp/worker-console.log), with optional line filtering.",
             inputSchema = ToolSchema(
                 properties = buildJsonObject {
                     put("lines", buildJsonObject {
@@ -495,7 +656,15 @@ class McpBackendServer(
                     })
                     put("file", buildJsonObject {
                         put("type", "string")
-                        put("description", "Optional relative log path under MaiBot, e.g. bots/<id>/temp/worker-console.log")
+                        put("description", "Optional relative/container log path, e.g. bots/<id>/temp/worker-console.log")
+                    })
+                    put("query", buildJsonObject {
+                        put("type", "string")
+                        put("description", "Optional filter query applied before taking trailing lines")
+                    })
+                    put("isRegex", buildJsonObject {
+                        put("type", "boolean")
+                        put("description", "Treat query as regex (default false: case-insensitive substring)")
                     })
                 }
             ),
@@ -505,6 +674,18 @@ class McpBackendServer(
             val lines = (req.arguments.intArg("lines") ?: 120).coerceIn(1, 500)
             val stripAnsi = req.arguments.boolArg("stripAnsi") ?: true
             val fileArg = req.arguments.strArg("file")?.trim()
+            val query = req.arguments.strArg("query")?.takeIf { it.isNotEmpty() }
+            val isRegex = req.arguments.boolArg("isRegex") ?: false
+
+            val filterRegex = if (query != null && isRegex) {
+                try {
+                    Regex(query)
+                } catch (e: Exception) {
+                    return@addTool mcpErr("Invalid regex in query: ${e.message}")
+                }
+            } else {
+                null
+            }
 
             val rawText = if (!fileArg.isNullOrEmpty()) {
                 val cfg = McpPrefsStore.loadConfig(context)
@@ -514,15 +695,7 @@ class McpBackendServer(
                 if (!target.exists() || !target.isFile) {
                     return@addTool mcpErr("Log file not found: $fileArg")
                 }
-                val bytes = target.length()
-                if (bytes > 512 * 1024) {
-                    target.inputStream().use { ins ->
-                        ins.skip(bytes - 512 * 1024)
-                        String(ins.readBytes(), StandardCharsets.UTF_8)
-                    }
-                } else {
-                    target.readText(StandardCharsets.UTF_8)
-                }
+                withContext(Dispatchers.IO) { readTailUtf8Lines(target) }
             } else {
                 String(hostBridge.getLiveLogBytes(), StandardCharsets.UTF_8)
             }
@@ -532,14 +705,21 @@ class McpBackendServer(
             } else {
                 rawText
             }
-            val splitLines = cleaned.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+            var splitLines = cleaned.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+            if (query != null) {
+                splitLines = if (filterRegex != null) {
+                    splitLines.filter { filterRegex.containsMatchIn(it) }
+                } else {
+                    splitLines.filter { it.contains(query, ignoreCase = true) }
+                }
+            }
             val tail = splitLines.takeLast(lines).joinToString("\n")
-            mcpOk(tail)
+            mcpOk(if (tail.isEmpty() && query != null) "No matching log lines." else tail)
         }
 
         server.addTool(
             name = "fs_list",
-            description = "List files and directories under the configured container root.",
+            description = "List files and directories under the configured container root (uses breadth-first traversal when recursive).",
             inputSchema = ToolSchema(
                 properties = buildJsonObject {
                     put("path", buildJsonObject {
@@ -548,7 +728,11 @@ class McpBackendServer(
                     })
                     put("recursive", buildJsonObject {
                         put("type", "boolean")
-                        put("description", "List recursively (default false)")
+                        put("description", "List recursively using BFS (default false)")
+                    })
+                    put("maxDepth", buildJsonObject {
+                        put("type", "integer")
+                        put("description", "Max traversal depth when recursive=true (1..10, default 4)")
                     })
                     put("maxEntries", buildJsonObject {
                         put("type", "integer")
@@ -566,33 +750,52 @@ class McpBackendServer(
             if (!dir.exists()) return@addTool mcpErr("Directory does not exist: ${dir.path}")
             if (!dir.isDirectory) return@addTool mcpErr("Not a directory: ${dir.path}")
             val recursive = req.arguments.boolArg("recursive") ?: false
+            val maxDepth = (req.arguments.intArg("maxDepth") ?: 4).coerceIn(1, 10)
             val maxEntries = (req.arguments.intArg("maxEntries") ?: 200).coerceIn(1, 500)
             val arr = JSONArray()
             val rootPrefix = dir.path.trimEnd(File.separatorChar) + File.separatorChar
+            var truncated = false
 
-            fun visit(current: File) {
-                val children = current.listFiles()?.sortedWith(compareBy({ !it.isDirectory }, { it.name })) ?: return
-                for (child in children) {
-                    if (arr.length() >= maxEntries) return
-                    if (child.name == ".venv" || child.name == "__pycache__" || child.name == ".git") {
-                        if (recursive) continue
-                    }
-                    val rel = child.path.removePrefix(rootPrefix)
-                    arr.put(JSONObject().apply {
-                        put("name", child.name)
-                        put("path", rel)
-                        put("type", if (child.isDirectory) "dir" else "file")
-                        if (child.isFile) put("size", child.length())
-                        put("mtime", child.lastModified())
-                    })
-                    if (recursive && child.isDirectory && arr.length() < maxEntries) {
-                        visit(child)
+            withContext(Dispatchers.IO) {
+                val queue = ArrayDeque<Pair<File, Int>>()
+                queue.addLast(dir to 0)
+                while (queue.isNotEmpty()) {
+                    val (current, depth) = queue.removeFirst()
+                    val children = current.listFiles()
+                        ?.sortedWith(compareBy({ !it.isDirectory }, { it.name }))
+                        ?: continue
+                    for (child in children) {
+                        if (recursive && (child.name == ".venv" || child.name == "__pycache__" ||
+                                child.name == ".git" || child.name == "node_modules")
+                        ) {
+                            continue
+                        }
+                        if (arr.length() >= maxEntries) {
+                            truncated = true
+                            return@withContext
+                        }
+                        val rel = child.path.removePrefix(rootPrefix)
+                        arr.put(JSONObject().apply {
+                            put("name", child.name)
+                            put("path", rel)
+                            put("type", if (child.isDirectory) "dir" else "file")
+                            if (child.isFile) put("size", child.length())
+                            put("mtime", child.lastModified())
+                        })
+                        if (recursive && child.isDirectory && depth + 1 < maxDepth) {
+                            queue.addLast(child to (depth + 1))
+                        }
                     }
                 }
             }
 
-            withContext(Dispatchers.IO) { visit(dir) }
-            mcpOk(arr.toString(2))
+            val result = JSONObject().apply {
+                put("path", dir.path)
+                put("count", arr.length())
+                put("truncated", truncated)
+                put("entries", arr)
+            }
+            mcpOk(result.toString(2))
         }
 
         server.addTool(
@@ -625,6 +828,9 @@ class McpBackendServer(
             if (!file.exists() || !file.isFile) {
                 return@addTool mcpErr("File not found: ${req.arguments.strArg("path")}")
             }
+            if (isLikelyBinary(file)) {
+                return@addTool mcpErr("Binary file cannot be read as UTF-8 text: ${req.arguments.strArg("path")}")
+            }
             if (file.length() > 2 * 1024 * 1024 && req.arguments.intArg("offsetLine") == null) {
                 return@addTool mcpErr("File larger than 2MB; specify offsetLine and limitLines")
             }
@@ -636,13 +842,16 @@ class McpBackendServer(
                 val sb = StringBuilder()
                 var lineNo = 0
                 var collected = 0
+                var hitLimit = false
                 file.bufferedReader(StandardCharsets.UTF_8).use { reader ->
                     while (true) {
                         val line = reader.readLine() ?: break
                         lineNo++
                         if (lineNo < startLine) continue
                         if (collected >= limit || sb.length >= 256 * 1024) {
-                            sb.append("\n... [truncated at line ").append(lineNo - 1).append(']')
+                            hitLimit = true
+                            sb.append("\n... [truncated at line ").append(lineNo - 1)
+                                .append("; call with offsetLine=").append(lineNo).append(" to continue]")
                             break
                         }
                         if (collected > 0) sb.append('\n')
@@ -650,23 +859,38 @@ class McpBackendServer(
                         collected++
                     }
                 }
-                sb.toString()
+                if (collected == 0 && !hitLimit) {
+                    if (lineNo == 0) "(empty file)" else "(offsetLine=$startLine exceeds EOF at line $lineNo)"
+                } else {
+                    if (!hitLimit) {
+                        sb.append("\n[EOF at line ").append(lineNo).append(']')
+                    }
+                    sb.toString()
+                }
             }
             mcpOk(resultText)
         }
 
         server.addTool(
             name = "fs_search",
-            description = "Search text or regex across files under the allowed container root.",
+            description = "Search text or regex across UTF-8 files under the allowed container root.",
             inputSchema = ToolSchema(
                 properties = buildJsonObject {
                     put("pattern", buildJsonObject {
                         put("type", "string")
-                        put("description", "Regex or literal search pattern")
+                        put("description", "Regex search pattern")
                     })
                     put("path", buildJsonObject {
                         put("type", "string")
                         put("description", "Subdirectory or file path (optional, defaults to root)")
+                    })
+                    put("caseSensitive", buildJsonObject {
+                        put("type", "boolean")
+                        put("description", "Case-sensitive regex match (default true)")
+                    })
+                    put("maxDepth", buildJsonObject {
+                        put("type", "integer")
+                        put("description", "Max directory traversal depth (1..20, default 8)")
                     })
                     put("maxMatches", buildJsonObject {
                         put("type", "integer")
@@ -682,8 +906,9 @@ class McpBackendServer(
             if (patternStr.isNullOrEmpty()) {
                 return@addTool mcpErr("pattern is required")
             }
+            val caseSensitive = req.arguments.boolArg("caseSensitive") ?: true
             val regex = try {
-                Regex(patternStr)
+                if (caseSensitive) Regex(patternStr) else Regex(patternStr, RegexOption.IGNORE_CASE)
             } catch (e: Exception) {
                 return@addTool mcpErr("Invalid regex: ${e.message}")
             }
@@ -693,28 +918,42 @@ class McpBackendServer(
                 return@addTool mcpErr(it.message ?: "Invalid path")
             }
             if (!root.exists()) return@addTool mcpErr("Path not found: ${root.path}")
+            val maxDepth = (req.arguments.intArg("maxDepth") ?: 8).coerceIn(1, 20)
             val maxMatches = (req.arguments.intArg("maxMatches") ?: 50).coerceIn(1, 200)
+            val maxFilesScanned = 4000
             val ubuntuRoot = File(hostBridge.getPaths().ubuntuPath)
             val basePrefix = root.path.trimEnd(File.separatorChar) + File.separatorChar
             val matches = StringBuilder()
             var count = 0
+            var filesScanned = 0
+            var hitScanCap = false
 
             withContext(Dispatchers.IO) {
-                fun scan(f: File) {
-                    if (count >= maxMatches) return
+                val queue = ArrayDeque<Pair<File, Int>>()
+                queue.addLast(root to 0)
+                while (queue.isNotEmpty() && count < maxMatches) {
+                    val (f, depth) = queue.removeFirst()
                     if (f.isDirectory) {
                         val name = f.name
-                        if (name == ".venv" || name == ".git" || name == "__pycache__" || name == "node_modules") return
-                        f.listFiles()?.forEach { scan(it) }
-                        return
+                        if (depth > 0 && (name == ".venv" || name == ".git" || name == "__pycache__" || name == "node_modules")) {
+                            continue
+                        }
+                        if (depth < maxDepth) {
+                            f.listFiles()?.sortedBy { it.name }?.forEach { child ->
+                                queue.addLast(child to (depth + 1))
+                            }
+                        }
+                        continue
                     }
-                    if (!f.isFile || f.length() > 1024 * 1024) return
-                    val canonical = runCatching { f.canonicalPath }.getOrNull() ?: return
-                    if (cfg.protectSecrets && isSecretPath(ubuntuRoot, canonical)) return
-                    val lower = f.name.lowercase()
-                    if (lower.endsWith(".sqlite3") || lower.endsWith(".db") || lower.endsWith(".png") ||
-                        lower.endsWith(".jpg") || lower.endsWith(".tar.gz") || lower.endsWith(".so")
-                    ) return
+                    if (!f.isFile || f.length() > 1024 * 1024) continue
+                    if (filesScanned >= maxFilesScanned) {
+                        hitScanCap = true
+                        break
+                    }
+                    filesScanned++
+                    val canonical = runCatching { f.canonicalPath }.getOrNull() ?: continue
+                    if (cfg.protectSecrets && isSecretPath(ubuntuRoot, canonical)) continue
+                    if (isLikelyBinary(f)) continue
 
                     try {
                         var lineNo = 0
@@ -732,15 +971,105 @@ class McpBackendServer(
                         }
                     } catch (_: Exception) {}
                 }
-                scan(root)
             }
 
-            mcpOk(if (count == 0) "No matches found." else matches.toString())
+            if (count >= maxMatches) {
+                matches.append("... [search truncated at ").append(maxMatches).append(" matches]\n")
+            } else if (hitScanCap) {
+                matches.append("... [search stopped after scanning ").append(maxFilesScanned).append(" files; narrow path or raise maxDepth]\n")
+            }
+            mcpOk(if (count == 0 && !hitScanCap) "No matches found." else matches.toString())
+        }
+
+        server.addTool(
+            name = "fs_edit",
+            description = "Perform targeted exact-text search-and-replace in an existing UTF-8 file inside the allowed container root (requires allowWrite).",
+            inputSchema = ToolSchema(
+                properties = buildJsonObject {
+                    put("path", buildJsonObject { put("type", "string") })
+                    put("oldText", buildJsonObject {
+                        put("type", "string")
+                        put("description", "Exact text to replace (must be non-empty)")
+                    })
+                    put("newText", buildJsonObject {
+                        put("type", "string")
+                        put("description", "Replacement text")
+                    })
+                    put("replaceAll", buildJsonObject {
+                        put("type", "boolean")
+                        put("description", "Replace all occurrences instead of requiring a single unique match (default false)")
+                    })
+                },
+                required = listOf("path", "oldText", "newText")
+            ),
+            toolAnnotations = ToolAnnotations(readOnlyHint = false, destructiveHint = false)
+        ) { req ->
+            recordToolCall("fs_edit")
+            val cfg = McpPrefsStore.loadConfig(context)
+            if (!cfg.allowWrite) {
+                return@addTool mcpErr("Write/edit operations are disabled in MCP settings (allowWrite=false)")
+            }
+            val oldText = req.arguments.strArg("oldText")
+            if (oldText.isNullOrEmpty()) {
+                return@addTool mcpErr("oldText must be a non-empty string")
+            }
+            val newText = req.arguments.strArg("newText")
+                ?: return@addTool mcpErr("newText is required")
+            val replaceAll = req.arguments.boolArg("replaceAll") ?: false
+
+            val target = resolveSandboxPath(cfg, req.arguments.strArg("path")).getOrElse {
+                return@addTool mcpErr(it.message ?: "Invalid path")
+            }
+            if (!target.exists() || !target.isFile) {
+                return@addTool mcpErr("File not found: ${req.arguments.strArg("path")}")
+            }
+            if (target.length() > 2 * 1024 * 1024) {
+                return@addTool mcpErr("File larger than 2MB; refusing in-memory edit")
+            }
+            if (isLikelyBinary(target)) {
+                return@addTool mcpErr("Binary file cannot be edited as UTF-8 text")
+            }
+
+            val editResult = withContext(Dispatchers.IO) {
+                val original = target.readText(StandardCharsets.UTF_8)
+                var occurrences = 0
+                var idx = 0
+                while (true) {
+                    val found = original.indexOf(oldText, idx)
+                    if (found == -1) break
+                    occurrences++
+                    idx = found + oldText.length
+                }
+                when {
+                    occurrences == 0 -> Pair(false, "oldText not found in ${target.path}")
+                    occurrences > 1 && !replaceAll -> Pair(
+                        false,
+                        "oldText matched $occurrences times in ${target.path}; provide more surrounding context or set replaceAll=true"
+                    )
+                    else -> {
+                        val updated = if (replaceAll) {
+                            original.replace(oldText, newText)
+                        } else {
+                            val first = original.indexOf(oldText)
+                            buildString(original.length - oldText.length + newText.length) {
+                                append(original, 0, first)
+                                append(newText)
+                                append(original, first + oldText.length, original.length)
+                            }
+                        }
+                        writeFileAtomic(target, updated)
+                        val byteLen = updated.toByteArray(StandardCharsets.UTF_8).size
+                        Pair(true, "Replaced $occurrences occurrence(s) in ${target.path} ($byteLen bytes)")
+                    }
+                }
+            }
+
+            if (editResult.first) mcpOk(editResult.second) else mcpErr(editResult.second)
         }
 
         server.addTool(
             name = "fs_write",
-            description = "Write or append text to a file inside the allowed container root (requires allowWrite).",
+            description = "Write or append UTF-8 text to a file inside the allowed container root (requires allowWrite).",
             inputSchema = ToolSchema(
                 properties = buildJsonObject {
                     put("path", buildJsonObject { put("type", "string") })
@@ -764,11 +1093,11 @@ class McpBackendServer(
             }
 
             withContext(Dispatchers.IO) {
-                target.parentFile?.mkdirs()
                 if (append) {
+                    target.parentFile?.mkdirs()
                     target.appendText(content, StandardCharsets.UTF_8)
                 } else {
-                    target.writeText(content, StandardCharsets.UTF_8)
+                    writeFileAtomic(target, content)
                 }
             }
             mcpOk("Wrote ${content.toByteArray(StandardCharsets.UTF_8).size} bytes to ${target.path}")
@@ -797,7 +1126,7 @@ class McpBackendServer(
             if (target.canonicalFile == rootCanonical) {
                 return@addTool mcpErr("Refusing to delete allowed root directory itself")
             }
-            if (!target.exists()) {
+            if (!pathEntryExistsIncludingSymlink(target)) {
                 return@addTool mcpErr("Target does not exist: ${target.path}")
             }
             val deleted = withContext(Dispatchers.IO) { target.deleteRecursively() }
@@ -809,8 +1138,8 @@ class McpBackendServer(
         }
 
         server.addTool(
-            name = "proot_exec",
-            description = "Execute a single shell command inside the Ubuntu PRoot container (requires allowExec).",
+            name = "container_exec",
+            description = "Execute a single shell command inside the Ubuntu container via chroot-ng (requires allowExec).",
             inputSchema = ToolSchema(
                 properties = buildJsonObject {
                     put("command", buildJsonObject { put("type", "string") })
@@ -822,12 +1151,16 @@ class McpBackendServer(
                         put("type", "integer")
                         put("description", "Timeout in seconds (1..120, default 30)")
                     })
+                    put("enableRewrite", buildJsonObject {
+                        put("type", "boolean")
+                        put("description", "Pass -R path-rewrite flag to chroot-ng (default false)")
+                    })
                 },
                 required = listOf("command")
             ),
             toolAnnotations = ToolAnnotations(readOnlyHint = false, destructiveHint = true)
         ) { req ->
-            recordToolCall("proot_exec")
+            recordToolCall("container_exec")
             val cfg = McpPrefsStore.loadConfig(context)
             if (!cfg.allowExec) {
                 return@addTool mcpErr("Shell execution is disabled in MCP settings (allowExec=false)")
@@ -838,26 +1171,25 @@ class McpBackendServer(
             }
             val workDir = req.arguments.strArg("workingDir")?.trim().takeIf { !it.isNullOrEmpty() } ?: "/root/MaiBot"
             val timeoutSec = (req.arguments.intArg("timeoutSec") ?: 30).coerceIn(1, 120)
+            val enableRewrite = req.arguments.boolArg("enableRewrite") ?: false
 
             val result = withContext(Dispatchers.IO) {
-                runProotCommand(command, workDir, timeoutSec)
+                runContainerCommand(command, workDir, timeoutSec, enableRewrite)
             }
             CallToolResult(
-                content = listOf(
-                    TextContent(result.output)
-                ),
+                content = listOf(TextContent(result.output)),
                 isError = !result.success
             )
         }
 
         server.addTool(
             name = "service_control",
-            description = "Start, stop, or restart the MaiBot daemon process (requires allowServiceControl).",
+            description = "Control the MaiBot daemon or clean stale runtime locks (requires allowServiceControl).",
             inputSchema = ToolSchema(
                 properties = buildJsonObject {
                     put("action", buildJsonObject {
                         put("type", "string")
-                        put("description", "One of: start, stop, restart")
+                        put("description", "One of: start, stop, restart, clean_locks")
                     })
                 },
                 required = listOf("action")
@@ -870,87 +1202,56 @@ class McpBackendServer(
                 return@addTool mcpErr("Service control is disabled in MCP settings (allowServiceControl=false)")
             }
             val action = req.arguments.strArg("action")?.lowercase()?.trim()
-            if (action !in setOf("start", "stop", "restart")) {
-                return@addTool mcpErr("Invalid action: $action (expected start, stop, or restart)")
+            when (action) {
+                "start", "stop", "restart" -> {
+                    val message = hostBridge.controlService(action)
+                    mcpOk(message)
+                }
+                "clean_locks" -> {
+                    val removed = hostBridge.cleanStaleLocks()
+                    mcpOk("Cleaned $removed stale runtime lock/socket artifacts.")
+                }
+                else -> mcpErr("Invalid action: $action (expected start, stop, restart, or clean_locks)")
             }
-            val message = hostBridge.controlService(action!!)
-            mcpOk(message)
-        }
-
-        server.addTool(
-            name = "rescue_clean_locks",
-            description = "Terminate orphan MaiBot workers and remove stale .lock, control.json, and UDS .sock artifacts (requires allowServiceControl).",
-            inputSchema = ToolSchema(properties = buildJsonObject {}),
-            toolAnnotations = ToolAnnotations(readOnlyHint = false, destructiveHint = true)
-        ) { _ ->
-            recordToolCall("rescue_clean_locks")
-            val cfg = McpPrefsStore.loadConfig(context)
-            if (!cfg.allowServiceControl) {
-                return@addTool mcpErr("Service control is disabled in MCP settings (allowServiceControl=false)")
-            }
-            val removed = hostBridge.cleanStaleLocks()
-            mcpOk("Cleaned $removed stale runtime lock/socket artifacts.")
         }
     }
 
-    private data class ProotResult(val success: Boolean, val output: String)
+    private data class ExecResult(val success: Boolean, val output: String)
 
-    private suspend fun runProotCommand(command: String, workingDir: String, timeoutSec: Int): ProotResult {
+    private fun killExecTreeByMarker(execId: String) {
+        val marker = "MAIBOT_MCP_EXEC_ID=$execId".toByteArray(StandardCharsets.US_ASCII)
+        val myPid = Process.myPid()
+        val myUid = Process.myUid()
+        val procDirs = File("/proc").listFiles { f -> f.isDirectory && f.name.all { it.isDigit() } } ?: return
+        for (dir in procDirs) {
+            val pid = dir.name.toIntOrNull() ?: continue
+            if (pid <= 1 || pid == myPid) continue
+            try {
+                if (Os.stat(dir.absolutePath).st_uid != myUid) continue
+                if (ContainerRuntimeSpec.hasEnvironMarker(File(dir, "environ"), marker)) {
+                    Os.kill(pid, OsConstants.SIGKILL)
+                }
+            } catch (_: Exception) {}
+        }
+    }
+
+    private suspend fun runContainerCommand(
+        command: String,
+        workingDir: String,
+        timeoutSec: Int,
+        enableRewrite: Boolean
+    ): ExecResult {
         val paths = hostBridge.getPaths()
         val runtimeBin = File(paths.binPath, "chroot-ng")
         if (!runtimeBin.exists()) {
-            return ProotResult(false, "chroot-ng binary not found at ${runtimeBin.absolutePath}")
+            return ExecResult(false, "chroot-ng binary not found at ${runtimeBin.absolutePath}")
         }
-        File(paths.tmpPath).mkdirs()
-        try {
-            android.system.Os.chmod(paths.tmpPath, 448)
-        } catch (_: Exception) {}
-
-        val cmd = mutableListOf(
-            runtimeBin.absolutePath,
-            "-u",
-            "-l",
-            "--shared-proc"
-        )
-        if (File("/sys").exists()) {
-            cmd.addAll(listOf("-b", "/sys:/sys"))
-        }
-        cmd.addAll(
-            listOf(
-                "-b", "${paths.tmpPath}:/tmp",
-                "-b", "${paths.tmpPath}:/dev/shm"
-            )
-        )
-
-        val fakeProcs = arrayOf(
-            ".vmstat", ".meminfo", ".cpuinfo",
-            ".sysctl_entry_cap_last_cap", ".sysctl_inotify_max_user_watches"
-        )
-        val targetProcs = arrayOf(
-            "/proc/vmstat", "/proc/meminfo", "/proc/cpuinfo",
-            "/proc/sys/kernel/cap_last_cap", "/proc/sys/fs/inotify/max_user_watches"
-        )
-        for (i in fakeProcs.indices) {
-            val fakeFile = File("${paths.ubuntuPath}/proc/${fakeProcs[i]}")
-            if (fakeFile.exists()) {
-                cmd.add("-b")
-                cmd.add("${fakeFile.absolutePath}:${targetProcs[i]}")
-            }
-        }
-
-        val relWorkDir = workingDir.trim().removePrefix("/")
-        val effectiveWorkDir = when {
-            relWorkDir.isEmpty() -> "/"
-            File(paths.ubuntuPath, relWorkDir).isDirectory -> if (workingDir.startsWith("/")) workingDir else "/$relWorkDir"
-            File(paths.ubuntuPath, "root").isDirectory -> "/root"
-            else -> "/"
-        }
-        cmd.addAll(listOf("-w", effectiveWorkDir))
-
+        val execId = UUID.randomUUID().toString()
         val guestEnv = linkedMapOf(
             "HOME" to "/root",
-            "PATH" to "/root/.local/bin:/root/MaiBot/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+            "PATH" to ContainerRuntimeSpec.GUEST_PATH,
             "MAIBOT_PROC_ROLE" to "mcp_exec",
+            "MAIBOT_MCP_EXEC_ID" to execId,
             "TERM" to "xterm-256color",
             "LANG" to "C.UTF-8",
             "LC_ALL" to "C.UTF-8",
@@ -960,26 +1261,31 @@ class McpBackendServer(
             "TEMP" to "/tmp",
             "TMP" to "/tmp"
         )
-        for ((k, v) in guestEnv) {
-            cmd.add("-E")
-            cmd.add("$k=$v")
-        }
-
-        val safeWorkDir = workingDir.replace("'", "'\\''")
-        val wrappedCmd = "export PATH=/root/.local/bin:/root/MaiBot/.venv/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin; " +
-            "cd '$safeWorkDir' 2>/dev/null || cd /root 2>/dev/null || cd /; $command"
-        cmd.addAll(listOf(paths.ubuntuPath, "/bin/sh", "-c", wrappedCmd))
+        val safeWorkDir = ContainerRuntimeSpec.shellQuoteSingle(workingDir)
+        val wrappedCmd = "export PATH=${ContainerRuntimeSpec.GUEST_PATH}; " +
+            "cd $safeWorkDir 2>/dev/null || cd /root 2>/dev/null || cd /; $command"
+        val cmd = ContainerRuntimeSpec.buildChrootArgs(
+            runtimeBinPath = runtimeBin.absolutePath,
+            ubuntuPath = paths.ubuntuPath,
+            tmpPath = paths.tmpPath,
+            workingDir = workingDir,
+            guestEnv = guestEnv,
+            shellArgs = listOf("/bin/sh", "-c", wrappedCmd),
+            enableRewrite = enableRewrite
+        )
 
         val pb = ProcessBuilder(cmd)
         pb.environment().apply {
             put("TMPDIR", paths.tmpPath)
             put("MAIBOT_PROC_ROLE", "mcp_exec")
+            put("MAIBOT_MCP_EXEC_ID", execId)
             put("TERM", "xterm-256color")
         }
         pb.redirectErrorStream(true)
 
         val proc = pb.start()
         val outputSb = StringBuilder()
+        var outputTruncated = false
         val readerThread = Thread {
             try {
                 val buf = CharArray(4096)
@@ -988,8 +1294,11 @@ class McpBackendServer(
                         val n = reader.read(buf)
                         if (n == -1) break
                         synchronized(outputSb) {
-                            if (outputSb.length < 128 * 1024) {
-                                outputSb.append(buf, 0, n)
+                            val remain = (128 * 1024) - outputSb.length
+                            if (remain > 0) {
+                                outputSb.append(buf, 0, minOf(n, remain))
+                            } else {
+                                outputTruncated = true
                             }
                         }
                     }
@@ -997,27 +1306,37 @@ class McpBackendServer(
             } catch (_: Exception) {}
         }.apply { start() }
 
-        val deadlineMs = System.currentTimeMillis() + timeoutSec * 1000L
         var exitCode: Int? = null
-        while (System.currentTimeMillis() < deadlineMs) {
-            try {
-                exitCode = proc.exitValue()
-                break
-            } catch (_: IllegalThreadStateException) {
-                delay(50)
+        try {
+            val deadlineMs = System.currentTimeMillis() + timeoutSec * 1000L
+            while (System.currentTimeMillis() < deadlineMs) {
+                try {
+                    exitCode = proc.exitValue()
+                    break
+                } catch (_: IllegalThreadStateException) {
+                    delay(50)
+                }
+            }
+        } finally {
+            if (exitCode == null) {
+                proc.destroyForcibly()
+                killExecTreeByMarker(execId)
             }
         }
 
         if (exitCode == null) {
-            proc.destroyForcibly()
             readerThread.join(300L)
-            return ProotResult(false, "Command timed out after ${timeoutSec}s\n$outputSb")
+            val text = synchronized(outputSb) { outputSb.toString() }
+            return ExecResult(false, "Command timed out after ${timeoutSec}s\n$text")
         }
 
         readerThread.join(500L)
-        return ProotResult(
+        val text = synchronized(outputSb) {
+            if (outputTruncated) "${outputSb}\n... [output truncated at 128KB]" else outputSb.toString()
+        }
+        return ExecResult(
             success = exitCode == 0,
-            output = "exitCode=$exitCode\n$outputSb"
+            output = "exitCode=$exitCode\n$text"
         )
     }
 }

@@ -74,6 +74,9 @@ class MirrorRegistry {
   static bool _isDirectNetwork = false;
   static bool get isDirectNetwork => _isDirectNetwork;
 
+  static bool _hasProbed = false;
+  static Future<void>? _probingFuture;
+
   /// Ubuntu Ports (ARM64) APT 软件源镜像列表
   static const List<String> aptPortMirrors = [
     'http://mirrors.tuna.tsinghua.edu.cn/ubuntu-ports/',
@@ -99,8 +102,30 @@ class MirrorRegistry {
     '8.8.8.8',
   ];
 
+  /// 确保当前会话至少完成一次并发镜像测速（单飞防重入，不重复探测）
+  static Future<void> ensureMirrorsProbed({void Function(String)? onLog}) {
+    if (_hasProbed) return Future<void>.value();
+    return probeFastestMirrors(onLog: onLog);
+  }
+
   /// 在安装流水线开始前，并发探测 GitHub 与 PyPI 线路，优选最佳网络线路（挂梯子优先直连）
-  static Future<void> probeFastestMirrors({void Function(String)? onLog}) async {
+  static Future<void> probeFastestMirrors({
+    void Function(String)? onLog,
+    bool force = false,
+  }) {
+    if (!force && _hasProbed) return Future<void>.value();
+    final inflight = _probingFuture;
+    if (inflight != null) return inflight;
+
+    final future = _runMirrorProbe(onLog: onLog).whenComplete(() {
+      _hasProbed = true;
+      _probingFuture = null;
+    });
+    _probingFuture = future;
+    return future;
+  }
+
+  static Future<void> _runMirrorProbe({void Function(String)? onLog}) async {
     onLog?.call('\x1b[36m[网络]\x1b[0m 测试网络连接...\r\n');
 
     final client = HttpClient()..connectionTimeout = const Duration(seconds: 4);

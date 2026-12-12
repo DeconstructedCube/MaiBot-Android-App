@@ -44,7 +44,11 @@ class GitService {
     String command, {
     Function(String)? onLog,
     Duration timeout = const Duration(minutes: 5),
+    bool probeMirrors = false,
   }) async {
+    if (probeMirrors) {
+      await MirrorRegistry.ensureMirrorsProbed();
+    }
     return await ProotRunner.runCommand(
       command,
       onLog: onLog,
@@ -76,38 +80,33 @@ class GitService {
     await _ensureGitOpsScriptDeployed();
 
     onLog?.call('正在从远端同步最新分支与引用信息 (git fetch)...\n');
-    await runInProot(
-      'bash $_gitOpsBin fetch_branches',
+    final res = await runInProot(
+      'bash $_gitOpsBin list_branches',
       onLog: onLog,
       timeout: const Duration(seconds: 40),
-    );
-
-    final res = await runInProot(
-      'git branch -r --no-color',
-      timeout: const Duration(seconds: 10),
+      probeMirrors: true,
     );
 
     final branches = <String>{};
+    bool inSection = false;
     for (final line in res.output.split('\n')) {
       var trimmed = line.trim();
-      if (trimmed.isEmpty || trimmed.contains('->') || trimmed.contains('HEAD')) {
+      if (trimmed == '__MAIBOT_BRANCHES_BEGIN__') {
+        inSection = true;
         continue;
       }
-      if (trimmed.contains('/')) {
-        trimmed = trimmed.substring(trimmed.indexOf('/') + 1);
+      if (trimmed == '__MAIBOT_BRANCHES_END__') {
+        break;
       }
-      if (trimmed.isNotEmpty) {
-        branches.add(trimmed);
+      if (!inSection || trimmed.isEmpty || trimmed.contains('->')) {
+        continue;
       }
-    }
-
-    final localRes = await runInProot(
-      'git branch --format="%(refname:short)"',
-      timeout: const Duration(seconds: 10),
-    );
-    for (final line in localRes.output.split('\n')) {
-      final trimmed = line.trim();
-      if (trimmed.isNotEmpty) {
+      if (trimmed.startsWith('remote:')) {
+        trimmed = trimmed.substring('remote:'.length).trim();
+      } else if (trimmed.startsWith('local:')) {
+        trimmed = trimmed.substring('local:'.length).trim();
+      }
+      if (trimmed.isNotEmpty && trimmed != 'HEAD') {
         branches.add(trimmed);
       }
     }
@@ -126,6 +125,7 @@ class GitService {
       'bash $_gitOpsBin fetch_tags',
       onLog: onLog,
       timeout: const Duration(seconds: 40),
+      probeMirrors: true,
     );
 
     final res = await runInProot(
@@ -162,6 +162,7 @@ class GitService {
       'bash $_gitOpsBin pull',
       onLog: onLog,
       timeout: const Duration(minutes: 5),
+      probeMirrors: true,
     );
   }
 
@@ -186,6 +187,7 @@ class GitService {
       'bash $_gitOpsBin switch_branch ${_shellQuote(branchName)}',
       onLog: onLog,
       timeout: const Duration(minutes: 5),
+      probeMirrors: true,
     );
   }
 
@@ -210,6 +212,7 @@ class GitService {
       'bash $_gitOpsBin switch_tag ${_shellQuote(tagName)}',
       onLog: onLog,
       timeout: const Duration(minutes: 5),
+      probeMirrors: true,
     );
   }
 }

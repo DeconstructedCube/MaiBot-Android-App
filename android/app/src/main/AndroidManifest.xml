@@ -76,7 +76,7 @@
             android:exported="false">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="Run local Linux PRoot environment and MaiBot backend service" />
+                android:value="Run local Linux container environment and MaiBot backend service" />
         </service>
         <!-- 无障碍保活服务：置于 :backend 进程，直接为 PRoot 后端进程提供系统级 BIND 保活保护 -->
         <service

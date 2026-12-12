@@ -3,6 +3,7 @@ import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
 import 'package:maibot_android/core/services/host_rescue_service.dart';
+import 'package:maibot_android/core/utils/app_log.dart';
 
 void main() {
   group('HostRescueService', () {
@@ -75,6 +76,12 @@ void main() {
       } finally {
         tmp.deleteSync(recursive: true);
       }
+    });
+
+    test('Log retains recent entries in memory for diagnostic export', () {
+      Log.i('diagnostic_probe_entry', tag: 'HostRescueTest');
+      final dumped = Log.dumpRecentLogs();
+      expect(dumped, contains('[I][HostRescueTest] diagnostic_probe_entry'));
     });
   });
 }

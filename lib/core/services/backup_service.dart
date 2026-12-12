@@ -88,11 +88,12 @@ class BackupService {
       storageStatus = await Permission.storage.request();
       if (storageStatus.isGranted) return true;
 
+      // 外部存储权限被拒时，确保应用内部备用备份目录可用
       final internalBackupDir = Directory('${RuntimeEnvir.homePath}/backups');
-      if (await internalBackupDir.exists()) {
-        return true;
+      if (!await internalBackupDir.exists()) {
+        await internalBackupDir.create(recursive: true);
       }
-      return false;
+      return await internalBackupDir.exists();
     } catch (e) {
       Log.w('请求存储权限异常: $e', tag: 'BackupService');
       return true;

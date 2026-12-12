@@ -74,6 +74,15 @@ case "$ACTION" in
         run_git_net fetch --all --prune 2>/dev/null || \
         run_git_net fetch origin 2>/dev/null || true
         ;;
+    list_branches)
+        run_git_net fetch origin "+refs/heads/*:refs/remotes/origin/*" --prune 2>/dev/null || \
+        run_git_net fetch --all --prune 2>/dev/null || \
+        run_git_net fetch origin 2>/dev/null || true
+        echo "__MAIBOT_BRANCHES_BEGIN__"
+        git for-each-ref --format="remote:%(refname:strip=3)" refs/remotes/origin 2>/dev/null || true
+        git for-each-ref --format="local:%(refname:short)" refs/heads 2>/dev/null || true
+        echo "__MAIBOT_BRANCHES_END__"
+        ;;
     fetch_tags)
         run_git_net fetch --tags --force origin 2>/dev/null || \
         run_git_net fetch --tags --prune 2>/dev/null || \

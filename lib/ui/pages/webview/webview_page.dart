@@ -34,6 +34,7 @@ class _WebViewPageState extends State<WebViewPage> {
 
   Worker? _customWebViewsWorker;
   Worker? _entryUrlWorker;
+  Worker? _webReadyWorker;
   String _lastLoadedEntryUrl = '';
   void _switchTab(int newIndex) {
     if (_currentIndex == newIndex) return;
@@ -67,12 +68,24 @@ class _WebViewPageState extends State<WebViewPage> {
         _maiBotController.loadRequest(Uri.parse(url));
       }
     });
+
+    _webReadyWorker = ever(homeController.webReadyVersion, (_) {
+      final entryUrl = homeController.activeWebEntryUrl.value;
+      final targetUrl = entryUrl.isNotEmpty
+          ? entryUrl
+          : 'http://127.0.0.1:${homeController.activeWebPort.value}';
+      if (targetUrl != _lastLoadedEntryUrl || entryUrl.isEmpty) {
+        _lastLoadedEntryUrl = targetUrl;
+        _maiBotController.loadRequest(Uri.parse(targetUrl));
+      }
+    });
   }
 
   @override
   void dispose() {
     _customWebViewsWorker?.dispose();
     _entryUrlWorker?.dispose();
+    _webReadyWorker?.dispose();
     super.dispose();
   }
 
@@ -318,29 +331,16 @@ class _WebViewPageState extends State<WebViewPage> {
       final customWebViews = homeController.webviewController.customWebViews;
 
       final List<Widget> pages = [
-        // 1. MaiBot 配置页面
-        Visibility(
-          key: const ValueKey('maibot_webview_visibility'),
-          visible: _currentIndex == 0,
-          maintainState: true,
-          child: WebViewWidget(
-              key: const ValueKey('maibot_webview'),
-              controller: _maiBotController),
+        WebViewWidget(
+          key: const ValueKey('maibot_webview'),
+          controller: _maiBotController,
         ),
-
-        // 3. 自定义 WebView 页面
         ...List.generate(customWebViews.length, (index) {
           final webview = customWebViews[index];
           final url = webview['url'] ?? '';
-          final int pageIndex = index + 1;
-          return Visibility(
-            key: ValueKey('custom_webview_visibility_${index}_$url'),
-            visible: _currentIndex == pageIndex,
-            maintainState: true,
-            child: WebViewWidget(
-              key: ValueKey('custom_webview_${index}_$url'),
-              controller: _getCustomController(url),
-            ),
+          return WebViewWidget(
+            key: ValueKey('custom_webview_${index}_$url'),
+            controller: _getCustomController(url),
           );
         }),
       ];
@@ -351,15 +351,25 @@ class _WebViewPageState extends State<WebViewPage> {
       int validCurrentIndex = _currentIndex;
       if (_previousNavItemCount != 0 &&
           _previousNavItemCount != currentNavItemCount) {
-        validCurrentIndex = settingsIndex;
+        final delta = currentNavItemCount - _previousNavItemCount;
+        final prevTerminalIdx = _previousNavItemCount - 2;
+        if (_currentIndex == 0) {
+          validCurrentIndex = 0;
+        } else if (_currentIndex >= prevTerminalIdx) {
+          validCurrentIndex = (_currentIndex + delta).clamp(0, settingsIndex);
+        } else {
+          validCurrentIndex = settingsIndex;
+        }
         _previousNavItemCount = currentNavItemCount;
-        WidgetsBinding.instance.addPostFrameCallback((_) {
-          if (mounted) {
-            setState(() {
-              _currentIndex = settingsIndex;
-            });
-          }
-        });
+        if (validCurrentIndex != _currentIndex) {
+          WidgetsBinding.instance.addPostFrameCallback((_) {
+            if (mounted) {
+              setState(() {
+                _currentIndex = validCurrentIndex;
+              });
+            }
+          });
+        }
       } else if (_previousNavItemCount == 0) {
         _previousNavItemCount = currentNavItemCount;
       }

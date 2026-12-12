@@ -18,11 +18,13 @@ class McpSettingsPage extends StatefulWidget {
   State<McpSettingsPage> createState() => _McpSettingsPageState();
 }
 
-class _McpSettingsPageState extends State<McpSettingsPage> {
+class _McpSettingsPageState extends State<McpSettingsPage>
+    with WidgetsBindingObserver {
   static const MethodChannel _channel = MethodChannel(Config.methodChannel);
 
   bool _loading = true;
   bool _saving = false;
+  bool _isForeground = true;
   Timer? _statusTimer;
 
   bool _enabled = false;
@@ -43,18 +45,41 @@ class _McpSettingsPageState extends State<McpSettingsPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     unawaited(_loadConfig());
-    _statusTimer = Timer.periodic(const Duration(seconds: 2), (_) {
-      if (mounted && !_saving) {
-        unawaited(_loadConfig(silent: true));
-      }
-    });
+    _startStatusTimer();
   }
 
   @override
   void dispose() {
     _statusTimer?.cancel();
+    WidgetsBinding.instance.removeObserver(this);
     super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed) {
+      _isForeground = true;
+      if (mounted && !_saving) {
+        unawaited(_loadConfig(silent: true));
+      }
+      _startStatusTimer();
+    } else if (state == AppLifecycleState.paused) {
+      _isForeground = false;
+      _statusTimer?.cancel();
+      _statusTimer = null;
+    }
+  }
+
+  void _startStatusTimer() {
+    _statusTimer?.cancel();
+    if (!_isForeground) return;
+    _statusTimer = Timer.periodic(const Duration(seconds: 2), (_) {
+      if (mounted && _isForeground && !_saving) {
+        unawaited(_loadConfig(silent: true));
+      }
+    });
   }
 
   Future<void> _loadConfig({bool silent = false}) async {
@@ -308,9 +333,9 @@ class _McpSettingsPageState extends State<McpSettingsPage> {
                 _buildCard(context, [
                   SwitchListTile(
                     secondary: const Icon(Icons.edit_document, size: 22),
-                    title: const Text('允许文件写入与删除', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 15)),
+                    title: const Text('允许文件编辑、写入与删除', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 15)),
                     subtitle: Text(
-                      '开放 fs_write 与 fs_delete 工具（关闭时仅允许只读排查）',
+                      '开放 fs_edit、fs_write 与 fs_delete 工具（关闭时仅允许只读排查）',
                       style: TextStyle(fontSize: 12, color: colorScheme.onSurfaceVariant),
                     ),
                     value: _allowWrite,
@@ -321,7 +346,7 @@ class _McpSettingsPageState extends State<McpSettingsPage> {
                     secondary: const Icon(Icons.terminal_rounded, size: 22),
                     title: const Text('允许容器 Shell 执行', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 15)),
                     subtitle: Text(
-                      '开放 proot_exec 在 Ubuntu 容器内执行命令',
+                      '开放 container_exec 在 Ubuntu 容器内执行命令',
                       style: TextStyle(fontSize: 12, color: colorScheme.onSurfaceVariant),
                     ),
                     value: _allowExec,
@@ -332,7 +357,7 @@ class _McpSettingsPageState extends State<McpSettingsPage> {
                     secondary: const Icon(Icons.restart_alt_rounded, size: 22),
                     title: const Text('允许服务控制与清锁', style: TextStyle(fontWeight: FontWeight.w600, fontSize: 15)),
                     subtitle: Text(
-                      '开放 service_control（启停/重启）与 rescue_clean_locks',
+                      '开放 service_control（启停、重启与清理残留锁）',
                       style: TextStyle(fontSize: 12, color: colorScheme.onSurfaceVariant),
                     ),
                     value: _allowServiceControl,

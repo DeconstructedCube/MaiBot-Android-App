@@ -325,14 +325,15 @@ class ProotService : Service() {
             resultReceiver?.send(0, Bundle())
             return START_NOT_STICKY
         }
-        // 处理 STOP 指令：立即安全停机，绝不二次启动服务或重新挂载前台通知
+        // 处理 STOP 指令：先置停机标志再入队串行执行，避免与在途 START/RESTART 并发竞态
         val isStopAction = "STOP".equals(action, ignoreCase = true) ||
                 ("CONTROL".equals(action, ignoreCase = true) && "STOP".equals(intent?.getStringExtra("action"), ignoreCase = true))
         if (isStopAction) {
-            Log.i(TAG, "收到明确停机指令 (action=$action)，立即终止后台所有进程并撤回前台通知")
+            Log.i(TAG, "收到明确停机指令 (action=$action)，入队终止后台所有进程并撤回前台通知")
             BackendPrefs.setUserStopped(this, true)
+            maibotProcess?.isStopped = true
 
-            serviceScope.launch {
+            val sendResult = commandChannel.trySend {
                 try {
                     mcpServer?.stop()
                     safelyTerminateAllProcesses()
@@ -340,6 +341,19 @@ class ProotService : Service() {
                     resultReceiver?.send(0, Bundle())
                     withContext(Dispatchers.Main) {
                         stopForegroundAndSelf()
+                    }
+                }
+            }
+            if (sendResult.isFailure) {
+                serviceScope.launch {
+                    try {
+                        mcpServer?.stop()
+                        safelyTerminateAllProcesses()
+                    } finally {
+                        resultReceiver?.send(0, Bundle())
+                        withContext(Dispatchers.Main) {
+                            stopForegroundAndSelf()
+                        }
                     }
                 }
             }
@@ -399,12 +413,19 @@ class ProotService : Service() {
 
             ensureForegroundNotification()
 
-            commandChannel.trySend {
+            val sendResult = commandChannel.trySend {
                 try {
-                    handleCommandAsync(action, ctrlAction, ctrlTarget, curBin, curHome, curTmp, curUbuntu, curUvIndex, curCols, curRows)
+                    val supersededByStop = BackendPrefs.isUserStopped(this@ProotService) &&
+                        ctrlAction != "SAFE_TERMINATE"
+                    if (!supersededByStop) {
+                        handleCommandAsync(action, ctrlAction, ctrlTarget, curBin, curHome, curTmp, curUbuntu, curUvIndex, curCols, curRows)
+                    }
                 } finally {
                     resultReceiver?.send(0, Bundle())
                 }
+            }
+            if (sendResult.isFailure) {
+                resultReceiver?.send(0, Bundle())
             }
         } else {
             resultReceiver?.send(0, null)
@@ -499,29 +520,10 @@ class ProotService : Service() {
         terminateOrphanDaemonProcesses()
 
         Log.i(TAG, "启动 MaiBot 服务进程 (cols=$cols, rows=$rows)...")
+        val safeUvIndex = ContainerRuntimeSpec.shellQuoteSingle(uvIndexUrl)
         val maibotCmd = """
-            export PATH=/root/MaiBot/.venv/bin:/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-            export TERM=xterm-256color
-            export COLORTERM=truecolor
-            export FORCE_COLOR=1
-            export CLICOLOR_FORCE=1
-            export CLICOLOR=1
-            export PYTHONUNBUFFERED=1
-            export PYTHONIOENCODING=utf-8
-            export PYTHON_COLORS=1
-            export RICH_FORCE_COLOR=1
-            export LOGURU_COLORIZE=true
-            export UV_COLOR=always
-            export UV_PROGRESS_MODE=visual
-            export UV_NO_PROGRESS=0
-            export UV_INDEX_URL='$uvIndexUrl'
-            export PIP_NO_COLOR=0
-            export LANG=C.UTF-8
-            export LC_ALL=C.UTF-8
-            export UV_LINK_MODE=copy
-            export TMPDIR=/tmp
-            export TEMP=/tmp
-            export TMP=/tmp
+            export PATH=${ContainerRuntimeSpec.GUEST_PATH}
+            export UV_INDEX_URL=$safeUvIndex
             mkdir -p /tmp /var/tmp
             cd /root/MaiBot
             rm -f /root/MaiBot/host/control.json /root/MaiBot/host/run.lock /root/MaiBot/host/model-config.lock \
@@ -558,26 +560,7 @@ class ProotService : Service() {
         val isDaemonMarked: Boolean
     )
 
-    private fun hasDaemonMarker(environFile: File): Boolean {
-        return try {
-            if (!environFile.canRead()) return false
-            val raw = environFile.readBytes()
-            val marker = "MAIBOT_PROC_ROLE=daemon".toByteArray(Charsets.US_ASCII)
-            if (raw.size < marker.size) return false
-            outer@ for (i in 0..(raw.size - marker.size)) {
-                if (i > 0 && raw[i - 1] != 0.toByte()) continue
-                val end = i + marker.size
-                if (end < raw.size && raw[end] != 0.toByte()) continue
-                for (j in marker.indices) {
-                    if (raw[i + j] != marker[j]) continue@outer
-                }
-                return true
-            }
-            false
-        } catch (_: Exception) {
-            false
-        }
-    }
+    private val daemonMarkerBytes = "MAIBOT_PROC_ROLE=daemon".toByteArray(Charsets.US_ASCII)
 
     private fun isMaiBotRuntimeCmdline(cmdlineFile: File): Boolean {
         return try {
@@ -595,6 +578,7 @@ class ProotService : Service() {
 
     private fun snapshotProcEntries(): List<ProcEntry> {
         val myPid = android.os.Process.myPid()
+        val myUid = android.os.Process.myUid()
         val procDirs = File("/proc").listFiles { f ->
             f.isDirectory && f.name.all { it.isDigit() }
         } ?: return emptyList()
@@ -603,19 +587,18 @@ class ProotService : Service() {
         for (dir in procDirs) {
             val pid = dir.name.toIntOrNull() ?: continue
             if (pid <= 1 || pid == myPid) continue
+            try {
+                if (Os.stat(dir.absolutePath).st_uid != myUid) continue
+            } catch (_: Exception) {
+                continue
+            }
             val statFile = File(dir, "stat")
             if (!statFile.canRead()) continue
             try {
-                val statText = statFile.readText()
-                val rParen = statText.lastIndexOf(')')
-                if (rParen <= 0 || rParen + 2 >= statText.length) continue
-                val fields = statText.substring(rParen + 2).trim().split(Regex("\\s+"))
-                if (fields.size < 4) continue
-                val ppid = fields[1].toIntOrNull() ?: -1
-                val pgrp = fields[2].toIntOrNull() ?: -1
-                val session = fields[3].toIntOrNull() ?: -1
-                val marked = hasDaemonMarker(File(dir, "environ")) || isMaiBotRuntimeCmdline(File(dir, "cmdline"))
-                entries.add(ProcEntry(pid, ppid, pgrp, session, marked))
+                val parsed = ContainerRuntimeSpec.parseProcStat(statFile.readText()) ?: continue
+                val marked = ContainerRuntimeSpec.hasEnvironMarker(File(dir, "environ"), daemonMarkerBytes) ||
+                    isMaiBotRuntimeCmdline(File(dir, "cmdline"))
+                entries.add(ProcEntry(pid, parsed.ppid, parsed.pgrp, parsed.session, marked))
             } catch (_: Exception) {}
         }
         return entries
@@ -736,44 +719,7 @@ class ProotService : Service() {
     }
 
     private fun cleanupStaleRuntimeArtifacts(ubuntuPath: String?, tmpPath: String?): Int {
-        var removed = 0
-        if (!ubuntuPath.isNullOrBlank()) {
-            val root = File(ubuntuPath, "root/MaiBot")
-            if (root.exists()) {
-                val targets = listOf(
-                    File(root, "host/control.json"),
-                    File(root, "host/run.lock"),
-                    File(root, "host/model-config.lock"),
-                    File(root, "data/.a_memorix_runtime_writer.lock")
-                )
-                for (f in targets) {
-                    try { if (f.exists() && f.delete()) removed++ } catch (_: Exception) {}
-                }
-                File(root, ".host-runtime/locks").listFiles()?.forEach { f ->
-                    if (f.isFile) {
-                        try { if (f.delete()) removed++ } catch (_: Exception) {}
-                    }
-                }
-                File(root, "bots").listFiles()?.forEach { botDir ->
-                    if (botDir.isDirectory) {
-                        listOf(
-                            File(botDir, "temp/instance.lock"),
-                            File(botDir, "data/.a_memorix_runtime_writer.lock")
-                        ).forEach { f ->
-                            try { if (f.exists() && f.delete()) removed++ } catch (_: Exception) {}
-                        }
-                    }
-                }
-            }
-        }
-        if (!tmpPath.isNullOrBlank()) {
-            File(tmpPath).listFiles { f -> f.isDirectory && f.name.startsWith("maibot-") }?.forEach { dir ->
-                dir.listFiles { f -> f.isFile && f.name.endsWith(".sock") }?.forEach { sock ->
-                    try { if (sock.delete()) removed++ } catch (_: Exception) {}
-                }
-            }
-        }
-        return removed
+        return ContainerRuntimeSpec.cleanupStaleRuntimeArtifacts(ubuntuPath, tmpPath)
     }
 
     private fun createMcpHostBridge(): McpHostBridge {
@@ -815,7 +761,7 @@ class ProotService : Service() {
                 val cols = sp.getInt("cols", 80).coerceIn(40, 200)
                 val rows = sp.getInt("rows", 28).coerceIn(16, 100)
                 val done = kotlinx.coroutines.CompletableDeferred<String>()
-                commandChannel.trySend {
+                val sendResult = commandChannel.trySend {
                     try {
                         when (action) {
                             "start" -> {
@@ -841,6 +787,9 @@ class ProotService : Service() {
                         done.complete("Action failed: ${e.message}")
                     }
                 }
+                if (sendResult.isFailure) {
+                    return "Service is shutting down."
+                }
                 return done.await()
             }
 
@@ -852,7 +801,7 @@ class ProotService : Service() {
                 val cols = sp.getInt("cols", 80).coerceIn(40, 200)
                 val rows = sp.getInt("rows", 28).coerceIn(16, 100)
                 val done = kotlinx.coroutines.CompletableDeferred<Int>()
-                commandChannel.trySend {
+                val sendResult = commandChannel.trySend {
                     try {
                         val wasRunning = maibotProcess?.isAlive() == true
                         if (wasRunning) {
@@ -869,6 +818,9 @@ class ProotService : Service() {
                     } catch (e: Exception) {
                         done.completeExceptionally(e)
                     }
+                }
+                if (sendResult.isFailure) {
+                    return 0
                 }
                 return done.await()
             }
@@ -1134,58 +1086,8 @@ class ProotService : Service() {
                     if (isStopped) return@launch
                     historyBuffer.clear()
 
-                    File(tmpPath).mkdirs()
-                    try {
-                        Os.chmod(tmpPath, 448)
-                    } catch (_: Exception) {}
-
-                    val cmd = mutableListOf<String>()
-                    val busyboxFile = File("$binPath/busybox")
-                    if (busyboxFile.exists()) {
-                        cmd.add(busyboxFile.absolutePath)
-                        cmd.add("setsid")
-                    }
-                    cmd.addAll(
-                        listOf(
-                            "$binPath/chroot-ng",
-                            "-u",
-                            "-l",
-                            "-R",
-                            "--shared-proc"
-                        )
-                    )
-                    if (File("/sys").exists()) {
-                        cmd.addAll(listOf("-b", "/sys:/sys"))
-                    }
-                    cmd.addAll(
-                        listOf(
-                            "-b", "$tmpPath:/tmp",
-                            "-b", "$tmpPath:/dev/shm"
-                        )
-                    )
-
-                    // Fake sysdata bindings for /proc entries not synthesized by chroot-ng
-                    val fakeProcs = arrayOf(
-                        ".vmstat", ".meminfo", ".cpuinfo",
-                        ".sysctl_entry_cap_last_cap", ".sysctl_inotify_max_user_watches"
-                    )
-                    val targetProcs = arrayOf(
-                        "/proc/vmstat", "/proc/meminfo", "/proc/cpuinfo",
-                        "/proc/sys/kernel/cap_last_cap", "/proc/sys/fs/inotify/max_user_watches"
-                    )
-                    for (i in fakeProcs.indices) {
-                        val fakeFile = File("$ubuntuPath/proc/${fakeProcs[i]}")
-                        if (fakeFile.exists()) {
-                            cmd.add("-b")
-                            cmd.add("${fakeFile.absolutePath}:${targetProcs[i]}")
-                        }
-                    }
-
-                    val effectiveWorkDir = if (File(ubuntuPath, "root").isDirectory) "/root" else "/"
-                    cmd.addAll(listOf("-w", effectiveWorkDir))
-
                     val guestEnv = linkedMapOf(
-                        "PATH" to "/root/MaiBot/.venv/bin:/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                        "PATH" to ContainerRuntimeSpec.GUEST_PATH,
                         "HOME" to "/root",
                         "MAIBOT_PROC_ROLE" to "daemon",
                         "TERM" to "xterm-256color",
@@ -1211,13 +1113,16 @@ class ProotService : Service() {
                         "TEMP" to "/tmp",
                         "TMP" to "/tmp"
                     )
-                    for ((k, v) in guestEnv) {
-                        cmd.add("-E")
-                        cmd.add("$k=$v")
-                    }
-
-                    cmd.add(ubuntuPath)
-                    cmd.add("/bin/sh")
+                    val cmd = ContainerRuntimeSpec.buildChrootArgs(
+                        runtimeBinPath = "$binPath/chroot-ng",
+                        ubuntuPath = ubuntuPath,
+                        tmpPath = tmpPath,
+                        workingDir = "/root",
+                        guestEnv = guestEnv,
+                        shellArgs = listOf("/bin/sh"),
+                        enableRewrite = true,
+                        busyboxSetsidPath = "$binPath/busybox"
+                    )
 
                     if (isStopped) return@launch
 
